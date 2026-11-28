@@ -21,14 +21,15 @@
   .stat-l{font-size:10px;letter-spacing:1.2px;text-transform:uppercase;color:var(--dim)}
   .stat-v{font-family:var(--mono);font-size:19px;font-weight:600;margin-top:2px}
   .tabs{display:flex;gap:6px;padding:12px 16px;overflow-x:auto}
-  .tab{background:transparent;border:1px solid var(--line);color:var(--dim);border-radius:20px;padding:7px 16px;font-size:13px;font-weight:600;white-space:nowrap;font-family:var(--sans)}
+  .tab{background:transparent;border:1px solid var(--line);color:var(--dim);border-radius:20px;padding:10px 16px;min-height:40px;font-size:13px;font-weight:600;white-space:nowrap;font-family:var(--sans)}
   .tab.on{background:var(--panel2);border-color:var(--blue);color:var(--text)}
   .wrap{padding:0 16px}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
   .row-item{display:flex;align-items:center;gap:12px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
   .bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden}
   .bar>div{height:100%;border-radius:3px;transition:width .4s ease}
-  .chk{width:26px;height:26px;border-radius:8px;border:1.5px solid var(--dim);background:transparent;color:var(--green);font-size:14px;flex-shrink:0}
+  .chk{width:30px;height:30px;border-radius:8px;border:1.5px solid var(--dim);background:transparent;color:var(--green);font-size:15px;flex-shrink:0;position:relative}
+  .chk::after{content:"";position:absolute;inset:-8px}
   .chk.on{border-color:var(--green);background:rgba(94,234,160,.15)}
   .name{font-weight:600;font-size:14px}
   .sub{font-size:11px;color:var(--dim);margin-top:2px}
@@ -77,7 +78,12 @@
   }
   .pfp{width:44px;height:44px;border-radius:22px;background:var(--panel2);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;overflow:hidden;padding:0;flex-shrink:0}
   .pfp img{width:100%;height:100%;object-fit:cover}
-  .menu{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(320px,88vw);padding:8px;margin:auto}
+  .stdep{display:flex;align-items:center;gap:10px;padding:8px 2px 0}
+  .stdep .lbl{white-space:nowrap}
+  .stdep select{flex:1;min-width:0}
+  .ubrow{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)}
+  .ubin{width:120px;text-align:right}
+  .menu{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(320px,88vw);padding:8px;margin:auto;max-height:82vh;overflow-y:auto}
   .menu button{display:block;width:100%;text-align:left;background:none;border:none;color:var(--text);font-family:var(--sans);font-size:15px;font-weight:600;padding:13px 12px;border-bottom:1px solid var(--line)}
   .menu button:last-child{border-bottom:none}
   .menu button.cbtn{display:block;text-align:center;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--dim);font-size:13px;padding:9px 6px}
@@ -141,10 +147,12 @@ const SEED = {
   carryAsk: [],
   history: [],
   receipts: [],
+  spends: [],
+  recurIgnore: [],
 };
 
 // ---------- helpers ----------
-const fmt = n => "$" + Number(n||0).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+const fmt = n => { const v=Math.round(Number(n||0)*100)/100; return (v<0?"-$":"$") + Math.abs(v).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}); };
 const fmtShort = n => { n=Number(n||0); if(n>=1e6) return "$"+(n/1e6).toFixed(1)+"M"; if(n>=1e4) return "$"+Math.round(n/1e3)+"k"; return fmt(n); };
 const esc = s => String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 // Title Case for names (each word capitalized). Preserves all-caps acronyms up to 3 chars and $/numbers.
@@ -437,6 +445,25 @@ if(typeof document!=="undefined"&&document.addEventListener){
   document.addEventListener("change",()=>{ newStep=true; },true);
 }
 function addLog(e){ S.log=[{id:Date.now()+Math.random(),ts:Date.now(),...e},...(S.log||[])].slice(0,200); }
+function cashAdj(id,delta,action){
+  delta=Math.round(Number(delta||0)*100)/100;
+  if(!delta) return false;
+  const a=S.cash.find(x=>x.id===id); if(!a) return false;
+  const nv=Math.round((a.amt+delta)*100)/100;
+  S.cash=S.cash.map(x=>x.id===id?{...x,amt:nv}:x);
+  if(a.link) propagateLink(a.link,nv);
+  addLog({name:a.name,action,delta,cat:"cash"});
+  return true;
+}
+// where a stub's net pay goes: "" = leave balances alone (already deposited)
+function stDepositDefault(j){ const d=j&&j.depositTo; return (d!=null&&d!==""&&S.cash.some(a=>String(a.id)===String(d)))?String(d):""; }
+function stDepositHTML(){
+  if(!S.cash.length) return "";
+  const cur=F.depositTo||"";
+  const opts=[`<option value="" ${cur===""?"selected":""}>Don't change balances (already deposited)</option>`]
+    .concat(S.cash.map(a=>`<option value="${a.id}" ${String(a.id)===cur?"selected":""}>Add to ${esc(a.name)} (${fmt(a.amt)})</option>`)).join("");
+  return `<div class="stdep"><div class="lbl">Deposit</div><select id="stDeposit" onchange="F.depositTo=this.value;stDraftSave()">${opts}</select></div>`;
+}
 function propagateLink(link,value){
   if(!link) return;
   value=Math.round(Number(value||0)*100)/100;  // no 17.999999999 balances
@@ -796,7 +823,16 @@ function toggleNotif(on){
 function settingChange(k,v){ S.settings[k]=(v==="true"||v===true)?true:(v==="false"||v===false)?false:(parseFloat(v)||0); persist(); checkAlerts(); softHdr(); }
 
 // ---------- actions ----------
-function setTab(t){ tab=t; render(); }
+const TAB_KEY=KEY+"-tab";
+function setTab(t){ tab=t; try{ localStorage.setItem(TAB_KEY,t); }catch(e){} render(); }
+function tabIntoView(){
+  try{
+    const a=document.querySelector(".tabs .tab.on"), box=a&&a.parentElement; if(!box) return;
+    const want=a.offsetLeft-(box.clientWidth-a.offsetWidth)/2;
+    box.scrollLeft=Math.max(0,want);
+  }catch(e){}
+}
+try{ const t=localStorage.getItem(TAB_KEY); if(t&&["budget","monthly","annual","debt","invest","accounts"].includes(t)) tab=t; }catch(e){}
 function dismissBanner(){ banner=""; render(); }
 // A mirrored annual bill and its Annual entry are the same bill: paying one pays the other.
 function syncAnnualPaid(key,id){
@@ -1041,7 +1077,7 @@ function resetApp(){
   autoBackup("before-reset");
   checkpoint();
   localStorage.removeItem(KEY);
-  S=migrate(JSON.parse(JSON.stringify(SEED))); banner="Fresh start"; tab="budget"; persist(); render();
+  S=migrate(JSON.parse(JSON.stringify(SEED))); banner="Fresh start"; tab="budget"; try{ localStorage.removeItem(TAB_KEY); }catch(e){} persist(); render();
 }
 function anchorChange(v){ S.payAnchor=v; persist(); render(); }
 function clearLog(){ if(confirm("Clear all history?")){ checkpoint(); S.log=[]; persist(); render(); } }
@@ -1184,6 +1220,7 @@ function openStub(jid){
     taxes:(j.taxTypes||[]).map(t=>({name:t.name,cur:0,ytd:0,_p:t.pct||0})),
     pto:(j.ptoPlans||[]).map(p=>({plan:p,taken:0,cur:0,bal:0})),
     ovr:{},
+    depositTo:stDepositDefault(j),
   };
   stSeedPrior();
   stAutofill();
@@ -1211,6 +1248,7 @@ function editStub(jid,sid,from){
     taxes:(st.taxes||[]).map(t=>{ const p=priorYtdOf(prior,"taxes",t.name); return {...t,_p:0,_pYtd:p,_man:true,_ytdMan:!near(t.ytd,p+(t.cur||0))}; }),
     pto:(st.pto||[]).map(p=>({...p})),
     ovr:{},
+    depositTo:(st.deposited&&S.cash.some(a=>a.id===st.deposited.to))?String(st.deposited.to):"",
   };
   F._priorId=prior?prior.id:null;
   // keep any summary box you had typed over
@@ -1375,7 +1413,16 @@ function saveStub(){
     gross:s.g,net:s.cur.net, // used by estimates
     pct:s.g?r2(((s.g-s.cur.net)/s.g)*100):0,
   };
+  const oldStub=editId!=null?(j.stubs||[]).find(x=>x.id===editId):null;
+  const prevDep=oldStub&&oldStub.deposited&&S.cash.some(a=>a.id===oldStub.deposited.to)?oldStub.deposited:null;
+  const depAcct=F.depositTo?S.cash.find(a=>String(a.id)===String(F.depositTo)):null;
+  if(depAcct) stub.deposited={to:depAcct.id,amt:r2(stub.net)};
   checkpoint();
+  const moves={};
+  if(prevDep) moves[prevDep.to]=(moves[prevDep.to]||0)-prevDep.amt;
+  if(depAcct) moves[depAcct.id]=(moves[depAcct.id]||0)+stub.deposited.amt;
+  Object.keys(moves).forEach(k=>{ const a=S.cash.find(x=>String(x.id)===k); if(a) cashAdj(a.id,moves[k],moves[k]>0?"paycheck":"paycheck fixed"); });
+  if(editId==null) j.depositTo=F.depositTo||"";
   if(editId!=null) j.stubs=(j.stubs||[]).map(x=>x.id===editId?stub:x);
   else j.stubs=[stub,...(j.stubs||[])];
   // learn saved options + amounts for future autofill, but only from the newest stub,
@@ -1394,9 +1441,17 @@ function saveStub(){
   persist(); closeSheet(); render();
   if(from==="page"){ stubSelJob=j.id; stubSelId=stub.id; openStubsPage(j.id); }
 }
+function stUndeposit(jid,sid){
+  const j=S.jobs.find(x=>x.id===jid), st=j&&(j.stubs||[]).find(x=>x.id===sid);
+  const d=st&&st.deposited, a=d&&S.cash.find(x=>x.id===d.to);
+  if(!a) return null;
+  return confirm(`This stub added ${fmt(d.amt)} to ${a.name}. Take that back out of ${a.name} too?\n\nCancel leaves the balance as it is.`)?d:null;
+}
 function delStub(jid,sid){
   if(!confirm("Delete this stub from history?")) return;
+  const und=stUndeposit(jid,sid);
   checkpoint();
+  if(und) cashAdj(und.to,-und.amt,"paycheck removed");
   S.jobs=S.jobs.map(j=>j.id!==jid?j:{...j,stubs:j.stubs.filter(s=>s.id!==sid)});
   persist(); openHistory(jid);
 }
@@ -2047,6 +2102,7 @@ function renderSheet(){
       <div class="sheet centered stubsheet">
         <h3>${editing.stubId!=null?"Edit":"Enter"} paystub</h3>
         <div class="frm">${body}</div>
+        ${stDepositHTML()}
         <div class="stbar">
           <div><div class="lbl">Net pay</div><div class="net mono g" id="stubNetLive">${net}</div></div>
           <div style="display:flex;gap:8px">
@@ -2719,6 +2775,7 @@ function openAddMenu(){
         <button onclick="addPick('paystub')">📄 &nbsp;Paystub</button>
         <button onclick="openScanMenu()">📷 &nbsp;Scan paystub / receipt</button>
         <button onclick="addPick('money')">➕ &nbsp;Add money</button>
+        <button onclick="openUpdateBalances()">🔄 &nbsp;Update balances</button>
         <button onclick="addPick('paybill')">✅ &nbsp;Pay a bill</button>
         <button onclick="addPick('move')">🔀 &nbsp;Move money</button>
         <button class="d" onclick="closeSheet()">Cancel</button>
@@ -3364,6 +3421,7 @@ function saveExpense(){
     if(cc.link) propagateLink(cc.link,nd);
   }
   addLog({name,action:"expense",delta:cat==="cash"?-amt:amt,cat,...(F.ts?{ts:F.ts}:{})});
+  S.spends=[{n:name,a:Math.round(amt*100)/100,ts:F.ts||Date.now()},...(S.spends||[])].slice(0,800);
   persist(); checkAlerts();
   // if this expense pushed a budget category over, optionally offer to rebalance
   if(cat==="misc"||cat==="health"||cat==="transport"){
@@ -3603,6 +3661,137 @@ function openDanger(){
       </div>
     </div>`;
 }
+// ---------- Update balances: every account on one list ----------
+const UB_GROUPS=[["cash","Bank accounts","amt"],["credit","Credit cards · owed","debt"],["monthly","Loans · owed","debt"],["invest","Investments","amt"]];
+function ubItems(k){ return k==="monthly"?S.monthly.filter(b=>(b.debt||0)>0):(S[k]||[]); }
+function openUpdateBalances(){
+  editing={tab:"balances"};
+  F={vals:{}};
+  const secs=UB_GROUPS.map(([k,label,f])=>{
+    const it=ubItems(k); if(!it.length) return "";
+    return `<div class="sec">${label}</div>`+it.map(x=>`
+      <div class="ubrow"><div class="name" style="flex:1;min-width:0">${esc(x.name||"Untitled")}${x.link?'<span class="lnk">⟲</span>':""}</div>
+        <input class="ubin mono" type="number" inputmode="decimal" step="0.01" value="${Number(x[f]||0).toFixed(2)}" id="ub_${k}_${x.id}" oninput="F.vals['${k}:${x.id}']=this.value"></div>`).join("");
+  }).join("");
+  document.getElementById("sheetHost").innerHTML=`
+    <div class="overlay center" onclick="if(event.target===this)closeSheet()">
+      <div class="sheet centered">
+        <h3>Update balances</h3>
+        <div class="hint" style="margin-bottom:6px">Type what each account shows now. Only the ones you change are saved.</div>
+        ${secs||'<div class="empty">No accounts yet.</div>'}
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
+          <button class="btn ghost" style="width:auto" onclick="closeSheet()">Cancel</button>
+          <button class="btn" style="width:auto" onclick="saveUpdateBalances()">Save</button>
+        </div>
+      </div>
+    </div>`;
+}
+function saveUpdateBalances(){
+  const ch=[];
+  Object.keys(F.vals||{}).forEach(key=>{
+    const [k,idRaw]=key.split(":"), id=Number(idRaw), raw=F.vals[key];
+    if(String(raw).trim()==="") return;
+    const v=Math.round(Number(raw)*100)/100; if(!isFinite(v)) return;
+    const f=VALUE_FIELD[k], x=(S[k]||[]).find(y=>y.id===id); if(!x||!f) return;
+    const old=Math.round(Number(x[f]||0)*100)/100;
+    if(Math.abs(v-old)>0.004) ch.push({k,id,f,v,old,name:x.name,link:x.link});
+  });
+  if(!ch.length){ closeSheet(); return; }
+  checkpoint();
+  ch.forEach(c=>{
+    S[c.k]=S[c.k].map(y=>y.id===c.id?{...y,[c.f]:c.v}:y);
+    if(c.link) propagateLink(c.link,c.v);
+    addLog({name:c.name,action:"balance updated",delta:Math.round((c.v-c.old)*100)/100,cat:c.k});
+  });
+  persist(); closeSheet(); checkAlerts(); render();
+}
+
+// ---------- Repeat charges: same place, about the same amount, two months running ----------
+const RC_SKIP=new Set(["expense","receipt",""]);
+function recurSources(){
+  const out=[], seen=new Set();
+  const add=(n,a,ts)=>{
+    a=Math.abs(Number(a)||0); ts=Number(ts)||0; if(!(a>0)||!ts) return;
+    const k=scanNorm(n); if(RC_SKIP.has(k)) return;
+    const d=new Date(ts), id=k+"|"+a.toFixed(2)+"|"+ymd(d);
+    if(seen.has(id)) return; seen.add(id);
+    out.push({n:String(n),k,a,ts,mk:d.getFullYear()*12+d.getMonth(),day:d.getDate()});
+  };
+  (S.spends||[]).forEach(x=>add(x.n,x.a,x.ts));
+  (S.receipts||[]).forEach(r=>{ if(r.refund) return; const t=r.date?new Date(r.date+"T12:00").getTime():r.at; add(r.merchant,r.total,t); });
+  (S.log||[]).forEach(e=>{ if(e.action==="expense"&&e.cat&&e.name) add(e.name,e.delta,e.ts); });
+  return out;
+}
+function findRecurring(){
+  const near=(a,b)=>Math.abs(a-b)<=Math.max(2,0.15*Math.max(a,b));
+  const known=new Set([...(S.monthly||[]),...(S.annual||[])].map(b=>scanNorm(b.name)));
+  const ign=new Set((S.recurIgnore||[]).map(scanNorm));
+  const now=new Date(), nowMk=now.getFullYear()*12+now.getMonth();
+  const groups={};
+  recurSources().forEach(x=>{ (groups[x.k]=groups[x.k]||[]).push(x); });
+  const res=[];
+  Object.keys(groups).forEach(k=>{
+    if(known.has(k)||ign.has(k)) return;
+    const g=groups[k].sort((a,b)=>a.ts-b.ts);
+    const byM={}; g.forEach(x=>{ (byM[x.mk]=byM[x.mk]||[]).push(x); });
+    const mks=Object.keys(byM).map(Number).sort((a,b)=>a-b);
+    if(mks.length<2) return;
+    if(g.length/mks.length>2.5) return;          // lots of trips a month = shopping, not a bill
+    if(nowMk-mks[mks.length-1]>2) return;        // stopped a while ago
+    // walk back from the newest month while each month has a close match to the next
+    let run=[byM[mks[mks.length-1]][byM[mks[mks.length-1]].length-1]];
+    for(let i=mks.length-2;i>=0;i--){
+      if(mks[i+1]-mks[i]!==1) break;
+      const m=byM[mks[i]].find(x=>near(x.a,run[0].a)); if(!m) break;
+      run.unshift(m);
+    }
+    if(run.length<2) return;
+    const amts=run.map(x=>x.a).sort((a,b)=>a-b), days=run.map(x=>x.day).sort((a,b)=>a-b);
+    const mid=a=>a[Math.floor((a.length-1)/2)];
+    res.push({k,name:titleCase(run[run.length-1].n),amt:Math.round(mid(amts)*100)/100,day:mid(days),months:run.map(x=>x.mk),last:run[run.length-1].ts});
+  });
+  return res.sort((a,b)=>b.last-a.last);
+}
+const MON3=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+function openRecurring(){
+  const list=findRecurring();
+  window._rcList=list;
+  const rows=list.map((r,i)=>`
+    <div class="card" style="padding:12px;margin-bottom:8px">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+        <div class="name" style="min-width:0">${esc(r.name)}</div><div class="mono">${fmt(r.amt)}</div></div>
+      <div class="sub">Seen ${r.months.map(m=>MON3[m%12]).join(", ")} · around the ${ord(r.day)}</div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px">
+        <button class="btn ghost" style="width:auto" onclick="recurIgnore(${i})">Ignore</button>
+        <button class="btn" style="width:auto" onclick="recurMakeBill(${i})">Make it a bill</button>
+      </div>
+    </div>`).join("");
+  document.getElementById("sheetHost").innerHTML=`
+    <div class="overlay center" onclick="if(event.target===this)closeSheet()">
+      <div class="sheet centered">
+        <h3>Repeat charges</h3>
+        <div class="hint" style="margin-bottom:10px">Same place, about the same amount, two months running. Make one a monthly bill so it counts before payday.</div>
+        ${rows||'<div class="empty">Nothing repeating yet.<br>Charges show up here after two months in a row.</div>'}
+        <div style="display:flex;justify-content:flex-end;margin-top:12px"><button class="btn ghost" style="width:auto" onclick="closeSheet()">Close</button></div>
+      </div>
+    </div>`;
+}
+function recurIgnore(i){
+  const r=(window._rcList||[])[i]; if(!r) return;
+  checkpoint(); S.recurIgnore=[...(S.recurIgnore||[]),r.k].slice(-300); persist();
+  openRecurring(); render(true);
+}
+function recurMakeBill(i){
+  const r=(window._rcList||[])[i]; if(!r) return;
+  closeSheet(); openEdit('monthly',null);
+  F.name=r.name; F.amt=r.amt; F.due=r.day;
+  renderSheet();
+}
+function recurNudgeHTML(){
+  let n=0; try{ n=findRecurring().length; }catch(e){ n=0; }
+  if(!n) return "";
+  return `<div class="hint" style="margin:0 0 10px;cursor:pointer" onclick="openRecurring()">🔁 ${n===1?"1 repeat charge looks":n+" repeat charges look"} like a bill. <span class="b">Review</span></div>`;
+}
 function openHistoryMenu(){
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
@@ -3611,6 +3800,7 @@ function openHistoryMenu(){
         <button onclick="openTxnHistory()">📋 &nbsp;Transactions &amp; account updates</button>
         <button onclick="openStubsPage()">🧾 &nbsp;Pay stubs</button>
         <button onclick="openReceipts()">🛍️ &nbsp;Receipts</button>
+        <button onclick="openRecurring()">🔁 &nbsp;Repeat charges</button>
         <button onclick="openPastMonths()">📈 &nbsp;Past months &amp; trends</button>
         <button class="d" onclick="closeSheet()">Close</button>
       </div>
@@ -3966,7 +4156,9 @@ function renderStubsPage(){
 }
 function delStubFromPage(jid,sid){
   if(!confirm("Delete this stub from history?")) return;
+  const und=stUndeposit(jid,sid);
   checkpoint();
+  if(und) cashAdj(und.to,-und.amt,"paycheck removed");
   S.jobs=S.jobs.map(j=>j.id!==jid?j:{...j,stubs:j.stubs.filter(s=>s.id!==sid)});
   stubSelId=null; persist(); openStubsPage(); render(true);
 }
@@ -4203,6 +4395,7 @@ function hdrStatsHTML(c){
   return `
     <div><div class="stat-l">Spendable Cash</div><div class="stat-v ${c.totalToSpend>=0?"g":"r"}">${fmt(c.totalToSpend)}</div></div>
     <div><div class="stat-l">Due By Payday</div><div class="stat-v ${c.dueBeforeTotal>0?"a":"g"}">${fmt(c.dueBeforeTotal)}</div></div>
+    <div onclick="alert('Safe till payday is your spendable cash, minus bills due before payday, minus what is left in your budget categories.')"><div class="stat-l">Safe Till Payday</div><div class="stat-v ${c.afterBills>=0?"g":"r"}">${fmt(c.afterBills)}</div></div>
     <div><div class="stat-l">Total Cash</div><div class="stat-v">${fmt(c.cashTotal)}</div></div>
     <div><div class="stat-l">Total Debt</div><div class="stat-v r">${fmt(c.totalDebt)}</div></div>
     <div><div class="stat-l">Net Worth</div><div class="stat-v ${c.netWorth>=0?"g":"r"}">${fmt(c.netWorth)}</div></div>`;
@@ -4397,7 +4590,7 @@ function monthlyTab(c){
       <button class="btn ghost" style="width:auto;padding:5px 12px;font-size:12px" onclick="resetMonthBills()">Reset ↺</button>
     </div>
     ${bar(((c.mTotal-c.mLeft)/(c.mTotal||1))*100,"var(--green)")}
-    <div style="height:10px"></div>${rows}
+    <div style="height:10px"></div>${off===0?recurNudgeHTML():""}<div class="hint" style="margin:0 0 10px">✓ marks a bill paid without moving money. To take it out of an account, use + → Pay a bill.</div>${rows}
     ${c.mDebt>0?`<div class="mono d" style="margin-top:12px;font-size:12px">Total outstanding debt: <span class="r">${fmt(c.mDebt)}</span></div>`:""}`;
 }
 // Stepping the viewed month is just a view change — fully reversible, both directions,
@@ -4431,7 +4624,7 @@ function annualTab(c){
   return `
     <div class="mono d" style="font-size:13px;margin:6px 0 12px">${fmt(c.aLeft)} left of ${fmt(c.aTotal)} this year</div>
     ${bar(Math.max(0,((c.aTotal-c.aLeft)/(c.aTotal||1))*100),"var(--green)")}
-    <div style="height:14px"></div>${rows}`;
+    <div style="height:14px"></div><div class="hint" style="margin:0 0 10px">✓ marks a bill paid without moving money. To take it out of an account, use + → Pay a bill.</div>${rows}`;
 }
 
 let debtSort="payoff";
@@ -4554,6 +4747,7 @@ function accountsTab(c){
   const empty=!S.cash.length&&!S.credit.length;
   if(empty) return `<div class="empty">No accounts yet.<br>Tap + for a cash account, or "+ Credit card".</div>`;
   return `
+    <button class="btn ghost" style="width:100%;margin-bottom:12px" onclick="openUpdateBalances()">🔄 &nbsp;Update all balances</button>
     ${S.cash.length?cashRows:""}
     ${S.credit.length?`<div class="sec" style="margin-top:20px">Credit · ${fmt(c.ccDebt)} owed / ${fmtShort(c.ccLimit)} limit</div>${ccRows}`:""}`;
 }
@@ -4596,6 +4790,7 @@ function render(keepScroll){
     <div class="wrap">${content}</div>
     ${fab}${fab2}`;
   applyTheme();
+  tabIntoView();
   if(y!=null) window.scrollTo(0,y);
 }
 
