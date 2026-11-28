@@ -83,6 +83,10 @@
   .stdep select{flex:1;min-width:0}
   .ubrow{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)}
   .ubin{width:120px;text-align:right}
+  .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(100px + env(safe-area-inset-bottom,0px));z-index:60;display:flex;align-items:center;gap:14px;
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px 10px 16px;box-shadow:0 6px 24px rgba(0,0,0,.35);font-size:13px;max-width:92vw}
+  .toast span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .toast button{background:transparent;border:none;color:var(--blue);font-weight:700;font-size:14px;padding:8px 6px;min-height:40px}
   .menu{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(320px,88vw);padding:8px;margin:auto;max-height:82vh;overflow-y:auto}
   .menu button{display:block;width:100%;text-align:left;background:none;border:none;color:var(--text);font-family:var(--sans);font-size:15px;font-weight:600;padding:13px 12px;border-bottom:1px solid var(--line)}
   .menu button:last-child{border-bottom:none}
@@ -121,6 +125,7 @@
 <body>
 <div id="app"></div>
 <div id="sheetHost"></div>
+<div id="toastHost"></div>
 <script>
 "use strict";
 const KEY = "ledger-v1";
@@ -378,7 +383,16 @@ const UNDO_MAX=40, STEP_GAP=4000;
 function stripTransient(obj){ const c={...obj}; delete c.__undo; return c; }
 // what counts as "your data" for undo: not the rebalance bar, alert bookkeeping or the month being viewed
 function undoKey(o){ const c={...o}; delete c.__undo; delete c.notified; delete c.viewMonthOffset; delete c.aiLast; return JSON.stringify(c); }
-function checkpoint(){ newStep=true; }
+function checkpoint(){ newStep=true; toastHide(); }
+let toastTimer=null;
+function undoToast(msg){
+  const h=document.getElementById("toastHost"); if(!h) return;
+  h.innerHTML=`<div class="toast"><span>${esc(msg)}</span><button onclick="toastUndo()">Undo</button></div>`;
+  try{ clearTimeout(toastTimer); }catch(e){}
+  toastTimer=setTimeout(toastHide,7000);
+}
+function toastHide(){ const h=typeof document!=="undefined"&&document.getElementById("toastHost"); if(h) h.innerHTML=""; }
+function toastUndo(){ toastHide(); doUndo(); }
 function trackUndo(cur){
   if(quietSave||lastSaved===null||cur===lastSaved){ return; }
   const now=Date.now();
@@ -1454,6 +1468,7 @@ function delStub(jid,sid){
   if(und) cashAdj(und.to,-und.amt,"paycheck removed");
   S.jobs=S.jobs.map(j=>j.id!==jid?j:{...j,stubs:j.stubs.filter(s=>s.id!==sid)});
   persist(); openHistory(jid);
+  undoToast("Deleted paystub");
 }
 function openHistory(jid){
   const j=S.jobs.find(x=>x.id===jid);
@@ -1532,12 +1547,12 @@ function doSaveFile(){
       // browser fallback: trigger a download
       const blob=new Blob([txt],{type:"application/json"});
       const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=name; a.click();
-      setBackupStatus("✓ Downloaded "+name);
+      markFileBackup(); setBackupStatus("✓ Downloaded "+name);
     }
   }catch(e){ setBackupStatus("✗ Couldn't save the file. Use Copy instead."); }
 }
 // Called from native code after a file save completes.
-window.ledgerBackupStatus=function(msg){ setBackupStatus(msg); };
+window.ledgerBackupStatus=function(msg){ if(String(msg).startsWith("✓")) markFileBackup(); setBackupStatus(msg); };
 function setBackupStatus(msg){
   backupStatus=msg;
   const el=document.getElementById("bkStatus");
@@ -1604,6 +1619,9 @@ function restoreFileChosen(inp){
 const AUTO_KEY=KEY+"-autoBackupAt";
 function hasAutoBackup(){ return !!(typeof window!=="undefined"&&window.Android&&typeof window.Android.autoBackup==="function"); }
 function lastAutoBackupAt(){ try{ return Number(localStorage.getItem(AUTO_KEY)||0); }catch(e){ return 0; } }
+const FILE_BK_KEY=KEY+"-fileBackupAt";
+function markFileBackup(){ try{ localStorage.setItem(FILE_BK_KEY,String(Date.now())); }catch(e){} }
+function lastBackupAt(){ let f=0; try{ f=Number(localStorage.getItem(FILE_BK_KEY)||0); }catch(e){} return Math.max(lastAutoBackupAt(),f); }
 function autoBackup(reason,raw){
   if(!hasAutoBackup()) return false;
   try{
@@ -1881,14 +1899,18 @@ function saveSheet(){
 }
 function delSheet(){
   checkpoint();
-  const gone=editing.item;
-  if(editing.tab==="monthly"&&gone.fromAnnual){
+  const gone=editing.item; let said=false;
+  if(editing.tab==="monthly"&&gone.fromAnnual){ said=true;
     S.annual=S.annual.map(a=>a.id===gone.fromAnnual?{...a,noMirror:gone.forMonth||liveCycleKey()}:a);
     banner="Removed from this month's bills. It's still on the Annual tab.";
   }
   S[editing.tab]=S[editing.tab].filter(x=>x.id!==editing.item.id);
   addLog({name:editing.item.name,action:"deleted",delta:0});
   persist(); closeSheet(); render();
+  if(!said) undoToast(`Deleted ${gone.name||"item"}`);
+}
+function amtFocus(id){
+  try{ const el=document.getElementById(id); if(el&&el.focus){ el.focus(); if(el.select) el.select(); } }catch(e){}
 }
 function fld(label,id,type,value,extra=""){
   return `<label class="fld"><span>${label}</span><input id="${id}" type="${type}" ${type==="number"?'step="0.01" inputmode="decimal"':""} value="${esc(value)}" ${extra}></label>`;
@@ -3379,7 +3401,7 @@ function expenseEntry(cat,id){
             ${nameList.map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join("")}
           </select></label>
         <div id="expNewWrap" style="display:none;margin-bottom:10px">${fld("New name","expNewName","text","",`oninput="F.name=this.value"`)}</div>
-        ${fld("Amount","expAmt","number","",`oninput="fSetNum('amt',this.value)" placeholder="0.00"`)}
+        ${fld("Amount","expAmt","number","",`enterkeyhint="done" onkeydown="if(event.key==='Enter'){event.preventDefault();saveExpense()}" oninput="fSetNum('amt',this.value)" placeholder="0.00"`)}
         ${payFromHTML}
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
           <button class="btn ghost" style="width:auto" onclick="openExpenseFlow()">← Back</button>
@@ -3387,6 +3409,7 @@ function expenseEntry(cat,id){
         </div>
       </div>
     </div>`;
+  amtFocus("expAmt");
 }
 function expNameSel(v){
   const w=document.getElementById("expNewWrap");
@@ -3432,6 +3455,7 @@ function saveExpense(){
     }
   }
   closeSheet(); render();
+  undoToast(`Logged ${name} · ${fmt(amt)}`);
 }
 function openAddMoney(){
   if(!S.cash.length){ alert("Add a bank account first."); closeSheet(); return; }
@@ -3455,7 +3479,7 @@ function payBillEntry(kind,id){
       <div class="menu" style="padding:16px">
         <div style="font-weight:700;font-size:15px;margin-bottom:4px">Pay ${esc(b.name)}</div>
         <div class="hint" style="margin-bottom:12px">${kind==="monthly"?(b.due?"Due the "+ord(b.due):"No due date"):("Due "+fmtDate(b.date))}${b.debt>0?` · owes ${fmt(b.debt)}`:""}</div>
-        ${fld("Amount","pbAmt","number",due,`oninput="fSetNum('amt',this.value)"`)}
+        ${fld("Amount","pbAmt","number",due,`enterkeyhint="done" onkeydown="if(event.key==='Enter'){event.preventDefault();savePayBill()}" oninput="fSetNum('amt',this.value)"`)}
         <label class="fld" style="margin:10px 0"><span>Pay from</span>
           <select onchange="F.from=this.value">
             <option value="">— choose account —</option>
@@ -3470,6 +3494,7 @@ function payBillEntry(kind,id){
         </div>
       </div>
     </div>`;
+  amtFocus("pbAmt");
 }
 function savePayBill(){
   const amt=Number(F.amt||0); if(!(amt>0)){ alert("Enter an amount."); return; }
@@ -3504,7 +3529,7 @@ function savePayBill(){
   if(newDebt!==null&&b.link) propagateLink(b.link,newDebt);
   addLog({name:b.name,action:"paid",delta:-amt,cat:kind});
   persist(); checkAlerts(); closeSheet(); render();
-  banner=`Paid ${b.name} — ${fmt(amt)}`; render();
+  undoToast(`Paid ${b.name} · ${fmt(amt)}`);
 }
 // ---------- move money ----------
 function openMoveMoney(){
@@ -3525,13 +3550,14 @@ function moveMoneyTo(fromId){
           <select onchange="F.toId=parseFloat(this.value)">
             ${others.map(a=>`<option value="${a.id}">${esc(a.name)} (${fmt(a.amt)})</option>`).join("")}
           </select></label>
-        ${fld("Amount","mmAmt","number","",`oninput="fSetNum('amt',this.value)" placeholder="0.00"`)}
+        ${fld("Amount","mmAmt","number","",`enterkeyhint="done" onkeydown="if(event.key==='Enter'){event.preventDefault();saveMoveMoney()}" oninput="fSetNum('amt',this.value)" placeholder="0.00"`)}
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
           <button class="btn ghost" style="width:auto" onclick="openMoveMoney()">← Back</button>
           <button class="btn" style="width:auto" onclick="saveMoveMoney()">Move</button>
         </div>
       </div>
     </div>`;
+  amtFocus("mmAmt");
 }
 function saveMoveMoney(){
   const amt=Number(F.amt||0); if(!(amt>0)){ alert("Enter an amount."); return; }
@@ -3549,7 +3575,7 @@ function saveMoveMoney(){
   if(to.link) propagateLink(to.link,to.amt+amt);
   addLog({name:`${from.name} → ${to.name}`,action:"moved",delta:amt,cat:"cash"});
   persist(); checkAlerts(); closeSheet(); render();
-  banner=`Moved ${fmt(amt)} from ${from.name} to ${to.name}`; render();
+  undoToast(`Moved ${fmt(amt)} to ${to.name}`);
 }
 function addMoneyTo(id){
   editing={tab:"addmoney",id};
@@ -3558,13 +3584,14 @@ function addMoneyTo(id){
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="menu" style="padding:16px">
         <div style="font-weight:700;font-size:15px;margin-bottom:12px">Add money to ${esc(S.cash.find(a=>a.id===id).name)}</div>
-        ${fld("Amount","amAmt","number","",`oninput="fSetNum('amt',this.value)" placeholder="0.00"`)}
+        ${fld("Amount","amAmt","number","",`enterkeyhint="done" onkeydown="if(event.key==='Enter'){event.preventDefault();saveAddMoney()}" oninput="fSetNum('amt',this.value)" placeholder="0.00"`)}
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
           <button class="btn ghost" style="width:auto" onclick="openAddMoney()">← Back</button>
           <button class="btn" style="width:auto" onclick="saveAddMoney()">Add</button>
         </div>
       </div>
     </div>`;
+  amtFocus("amAmt");
 }
 function saveAddMoney(){
   const amt=Number(F.amt||0); if(!(amt>0)){ alert("Enter an amount."); return; }
@@ -3574,6 +3601,7 @@ function saveAddMoney(){
   if(a.link) propagateLink(a.link,a.amt+amt);
   addLog({name:a.name,action:"added money",delta:amt,cat:"cash"});
   persist(); closeSheet(); render();
+  undoToast(`Added ${fmt(amt)} to ${a.name}`);
 }
 function openSettings(){
   const st=S.settings;
@@ -3585,7 +3613,7 @@ function openSettings(){
           <span>${st.theme==="light"?"☀️ Light theme":"🌙 Dark theme"}</span><span class="b">Switch</span>
         </button>
         <button onclick="openNotifSettings()">🔔 &nbsp;Notifications ${st.notif?'<span class="g">On</span>':'<span class="d">Off</span>'}</button>
-        <button onclick="openBackup()">💾 &nbsp;Backup &amp; restore</button>
+        <button onclick="openBackup()">💾 &nbsp;Backup &amp; restore <span class="${Date.now()-lastBackupAt()>14*86400000?"a":"d"}">· ${agoText(lastBackupAt())}</span></button>
         ${aiInfo()?`<button onclick="openAISettings('settings')">🤖 &nbsp;AI for Analyze <span class="b">${aiName(aiInfo().provider)}</span></button>`:""}
         ${hasSnapshot()?`<button onclick="openSnapshot()">☁️ &nbsp;Budget snapshot ${snapInfo().on?'<span class="g">On</span>':'<span class="d">Off</span>'}</button>`:""}
         <button class="r" onclick="openDanger()">⚠️ &nbsp;Danger zone</button>
@@ -3624,7 +3652,7 @@ function openBackup(){
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="menu" style="padding:16px;max-height:88vh;overflow-y:auto">
         <div style="font-weight:700;font-size:15px;margin-bottom:10px">Backup &amp; restore</div>
-        ${auto?`<div class="hint" style="margin-bottom:8px">Automatic backups go to <b>Documents/Ledger</b> (My Files): weekly, on Start next month, at each new month and before a restore. The newest 8 are kept. Last one: <b>${agoText(lastAutoBackupAt())}</b>.</div>
+        ${auto?`<div class="hint" style="margin-bottom:8px">Automatic backups go to <b>Documents/Ledger</b> (My Files): weekly, on Start next month, at each new month and before a restore. The newest 8 are kept. Last backup: <b>${agoText(lastBackupAt())}</b>.</div>
         <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
           <button class="btn" style="width:auto" onclick="backupNow()">Back up now</button>
           <button class="btn ghost" style="width:auto" onclick="doSaveFile()">Save a copy elsewhere…</button>
@@ -4161,6 +4189,7 @@ function delStubFromPage(jid,sid){
   if(und) cashAdj(und.to,-und.amt,"paycheck removed");
   S.jobs=S.jobs.map(j=>j.id!==jid?j:{...j,stubs:j.stubs.filter(s=>s.id!==sid)});
   stubSelId=null; persist(); openStubsPage(); render(true);
+  undoToast("Deleted paystub");
 }
 function stubDetailHTML(j,s){
   const trow=(cells,head)=>`<div class="trow ${head?"thead":""}">${cells.map(c=>`<span style="flex:1;min-width:0">${c}</span>`).join("")}</div>`;
@@ -4749,7 +4778,8 @@ function accountsTab(c){
   return `
     <button class="btn ghost" style="width:100%;margin-bottom:12px" onclick="openUpdateBalances()">🔄 &nbsp;Update all balances</button>
     ${S.cash.length?cashRows:""}
-    ${S.credit.length?`<div class="sec" style="margin-top:20px">Credit · ${fmt(c.ccDebt)} owed / ${fmtShort(c.ccLimit)} limit</div>${ccRows}`:""}`;
+    ${S.credit.length?`<div class="sec" style="margin-top:20px">Credit · ${fmt(c.ccDebt)} owed / ${fmtShort(c.ccLimit)} limit</div>${ccRows}`:""}
+    <div class="hint" style="margin-top:16px;cursor:pointer" onclick="openBackup()">💾 Last backup: <span class="${Date.now()-lastBackupAt()>14*86400000?"a":""}">${agoText(lastBackupAt())}</span></div>`;
 }
 
 // ---------- main render ----------
