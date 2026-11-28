@@ -25,6 +25,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
+import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -36,6 +37,10 @@ import android.window.OnBackInvokedDispatcher;
 import androidx.core.content.FileProvider;
 
 import com.google.android.gms.tasks.Tasks;
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanner;
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions;
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning;
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult;
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.text.Text;
 import com.google.mlkit.vision.text.TextRecognition;
@@ -54,7 +59,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -66,6 +76,14 @@ public class MainActivity extends Activity {
     private static final int SCAN_FILE_REQ = 45;   // scan: photo or PDF from the device
     private static final int SNAP_MD_REQ = 46;     // budget snapshot: where the Markdown file goes
     private static final int SNAP_JSON_REQ = 47;   // budget snapshot: where the JSON file goes
+    private static final int SCAN_DOC_REQ = 48;    // scan: ML Kit document scanner (auto-crop)
+    private static final int RECEIPT_ZIP_REQ = 49; // receipts: where the "with photos" zip goes
+
+    /** Receipt photos live in the app's private folder (files/receipts), never in the page's storage. */
+    static final String RECEIPT_DIR = "receipts";
+    private static final Pattern RECEIPT_NAME = Pattern.compile("rc-\\d{10,16}\\.jpg");
+    private static final int RECEIPT_EDGE = 1600, THUMB_EDGE = 240;
+    private static final long DAY_MS = 24L * 60 * 60 * 1000;
 
     /** Automatic backups go to Documents/Ledger (visible in My Files, kept after uninstall). */
     static final String BACKUP_DIR = "Ledger";
@@ -77,6 +95,8 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileCallback;
     private String pendingSaveText;   // backup text waiting for the user to pick a place
     private String cameraPath;        // temp photo for a camera scan
+    private volatile boolean scanKeep = false; // receipts keep their photo; paystubs don't
+    private String pendingZipJson;    // receipt records waiting for the user to pick where the zip goes
     private Uri pendingSnapMd;        // Markdown file picked, waiting for the JSON pick
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final ExecutorService aiExec = Executors.newSingleThreadExecutor(); // Claude calls, so a slow answer never holds up backups or scans
@@ -87,6 +107,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         if (savedInstanceState != null) {
             cameraPath = savedInstanceState.getString("cameraPath");
+            scanKeep = savedInstanceState.getBoolean("scanKeep", false);
             String pm = savedInstanceState.getString("pendingSnapMd");
             if (pm != null) pendingSnapMd = Uri.parse(pm);
         }
@@ -155,6 +176,7 @@ public class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         if (cameraPath != null) out.putString("cameraPath", cameraPath);
+        out.putBoolean("scanKeep", scanKeep);
         if (pendingSnapMd != null) out.putString("pendingSnapMd", pendingSnapMd.toString());
     }
 
@@ -242,7 +264,9 @@ public class MainActivity extends Activity {
                 scanReply("{\"cancel\":true}");
                 return;
             }
-            io.execute(() -> runScan(Uri.fromFile(new File(path)), false, new File(path)));
+            final boolean keep = scanKeep;
+            io.execute(() -> runScan(Collections.singletonList(Uri.fromFile(new File(path))), false,
+                    Collections.singletonList(new File(path)), keep));
         } else if (req == SCAN_FILE_REQ) {
             if (result != RESULT_OK || data == null || data.getData() == null) {
                 scanReply("{\"cancel\":true}");
@@ -252,7 +276,37 @@ public class MainActivity extends Activity {
             final String type = getContentResolver().getType(uri);
             final boolean pdf = "application/pdf".equals(type)
                     || uri.toString().toLowerCase().endsWith(".pdf");
-            io.execute(() -> runScan(uri, pdf, null));
+            final boolean keep = scanKeep;
+            io.execute(() -> runScan(Collections.singletonList(uri), pdf, null, keep));
+        } else if (req == SCAN_DOC_REQ) {
+            GmsDocumentScanningResult r = null;
+            if (result == RESULT_OK && data != null) {
+                try { r = GmsDocumentScanningResult.fromActivityResultIntent(data); } catch (Exception ignored) {}
+            }
+            final List<Uri> uris = new ArrayList<>();
+            final List<File> temp = new ArrayList<>();
+            if (r != null && r.getPages() != null) {
+                for (GmsDocumentScanningResult.Page pg : r.getPages()) {
+                    Uri u = pg.getImageUri();
+                    if (u == null) continue;
+                    uris.add(u);
+                    // the scanner writes its pages into our cache; clear them once read
+                    if ("file".equals(u.getScheme()) && u.getPath() != null && u.getPath().startsWith(getCacheDir().getAbsolutePath()))
+                        temp.add(new File(u.getPath()));
+                }
+            }
+            if (uris.isEmpty()) { scanReply("{\"cancel\":true}"); return; }
+            final boolean keep = scanKeep;
+            io.execute(() -> runScan(uris, false, temp, keep));
+        } else if (req == RECEIPT_ZIP_REQ) {
+            final String json = pendingZipJson;
+            pendingZipJson = null;
+            if (result != RESULT_OK || data == null || data.getData() == null || json == null) {
+                receiptExportStatus("Export cancelled.");
+                return;
+            }
+            final Uri uri = data.getData();
+            io.execute(() -> writeReceiptZip(uri, json));
         }
     }
 
@@ -278,6 +332,33 @@ public class MainActivity extends Activity {
 
     // ---------- scanning (ML Kit, on the phone, nothing uploaded) ----------
     private void startScan(String source) {
+        if ("camera".equals(source)) { startDocScanner(); return; }
+        startScanPlain(source);
+    }
+
+    /** ML Kit's document scanner finds the page edges, crops and flattens it. It needs Google Play
+     *  services and enough memory; if it can't run, fall back to the plain camera. */
+    private void startDocScanner() {
+        try {
+            GmsDocumentScannerOptions o = new GmsDocumentScannerOptions.Builder()
+                    .setGalleryImportAllowed(false)
+                    .setPageLimit(scanKeep ? 1 : PDF_MAX_PAGES)
+                    .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
+                    .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+                    .build();
+            GmsDocumentScanner sc = GmsDocumentScanning.getClient(o);
+            sc.getStartScanIntent(this)
+                    .addOnSuccessListener(sender -> {
+                        try { startIntentSenderForResult(sender, SCAN_DOC_REQ, null, 0, 0, 0); }
+                        catch (Exception e) { startScanPlain("camera"); }
+                    })
+                    .addOnFailureListener(e -> startScanPlain("camera"));
+        } catch (Throwable t) {
+            startScanPlain("camera");
+        }
+    }
+
+    private void startScanPlain(String source) {
         try {
             if ("camera".equals(source)) {
                 File dir = new File(getCacheDir(), "scan");
@@ -306,12 +387,15 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Runs on the io thread. Reads the image or the first pages of a PDF, sends lines to JS. */
-    private void runScan(Uri uri, boolean pdf, File deleteAfter) {
+    /** Runs on the io thread. Reads the images or the first pages of a PDF, sends lines to JS.
+     *  For a receipt (keep), the first page is also saved as a compressed JPEG + thumbnail. */
+    private void runScan(List<Uri> uris, boolean pdf, List<File> deleteAfter, boolean keep) {
         TextRecognizer rec = null;
         File pdfCopy = null;
+        String photo = null;
         try {
             List<Bitmap> pages = new ArrayList<>();
+            Uri uri = uris.get(0);
             if (pdf) {
                 pdfCopy = new File(getCacheDir(), "scan-" + System.currentTimeMillis() + ".pdf");
                 copy(uri, pdfCopy); // PdfRenderer needs a seekable file
@@ -330,11 +414,14 @@ public class MainActivity extends Activity {
                     }
                 }
             } else {
-                Bitmap b = decodeImage(uri);
-                if (b == null) throw new Exception("couldn't open that image");
-                pages.add(b);
+                for (int k = 0; k < uris.size() && k < PDF_MAX_PAGES; k++) {
+                    Bitmap b = decodeImage(uris.get(k));
+                    if (b == null) throw new Exception("couldn't open that image");
+                    pages.add(b);
+                }
             }
             if (pages.isEmpty()) throw new Exception("nothing to read");
+            if (keep) photo = keepReceiptPhoto(pages.get(0));
 
             rec = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
             JSONArray lines = new JSONArray();
@@ -354,15 +441,162 @@ public class MainActivity extends Activity {
                 yOffset += b.getHeight() + 200; // keep pages apart so rows never merge
                 b.recycle();
             }
-            scanReply(new JSONObject().put("lines", lines).toString());
+            JSONObject out = new JSONObject().put("lines", lines);
+            if (photo != null) out.put("photo", photo);
+            scanReply(out.toString());
         } catch (Throwable e) {
+            if (photo != null) deleteReceiptFiles(photo);
             String m = e.getMessage();
             if (e instanceof OutOfMemoryError) m = "the image is too large";
             scanReply(errJson(m == null ? "scan failed" : m));
         } finally {
             if (rec != null) rec.close();
             if (pdfCopy != null) pdfCopy.delete();
-            if (deleteAfter != null) deleteAfter.delete(); // the photo isn't kept
+            if (deleteAfter != null) for (File f : deleteAfter) f.delete(); // the camera's original isn't kept
+        }
+    }
+
+    // ---------- receipt photos ----------
+    private File receiptDir(boolean trash) {
+        File d = new File(getFilesDir(), RECEIPT_DIR);
+        if (trash) d = new File(d, "trash");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private static String thumbName(String name) { return name.substring(0, name.length() - 4) + ".t.jpg"; }
+
+    /** The saved file for a receipt photo (or its thumbnail), looking in the trash too; null for a bad name. */
+    private File receiptFile(String name, boolean thumb) {
+        if (name == null || !RECEIPT_NAME.matcher(name).matches()) return null;
+        String n = thumb ? thumbName(name) : name;
+        File f = new File(receiptDir(false), n);
+        if (f.exists()) return f;
+        File t = new File(receiptDir(true), n);
+        return t.exists() ? t : f;
+    }
+
+    private String keepReceiptPhoto(Bitmap b) {
+        String name = "rc-" + System.currentTimeMillis() + ".jpg";
+        try {
+            File dir = receiptDir(false);
+            writeJpeg(b, RECEIPT_EDGE, 72, new File(dir, name));
+            writeJpeg(b, THUMB_EDGE, 70, new File(dir, thumbName(name)));
+            return name;
+        } catch (Throwable t) {
+            deleteReceiptFiles(name);
+            return null; // the scan still works, just without a photo
+        }
+    }
+
+    private static void writeJpeg(Bitmap b, int edge, int quality, File f) throws Exception {
+        float s = Math.min(1f, (float) edge / Math.max(b.getWidth(), b.getHeight()));
+        Bitmap x = s < 1f ? Bitmap.createScaledBitmap(b, Math.max(1, Math.round(b.getWidth() * s)),
+                Math.max(1, Math.round(b.getHeight() * s)), true) : b;
+        try (OutputStream os = new FileOutputStream(f)) {
+            if (!x.compress(Bitmap.CompressFormat.JPEG, quality, os)) throw new Exception("couldn't save the photo");
+        } finally {
+            if (x != b) x.recycle();
+        }
+    }
+
+    private void deleteReceiptFiles(String name) {
+        if (name == null || !RECEIPT_NAME.matcher(name).matches()) return;
+        for (boolean trash : new boolean[]{false, true}) {
+            new File(receiptDir(trash), name).delete();
+            new File(receiptDir(trash), thumbName(name)).delete();
+        }
+    }
+
+    private static boolean moveFile(File from, File to) {
+        if (!from.exists()) return false;
+        if (from.renameTo(to)) { to.setLastModified(System.currentTimeMillis()); return true; }
+        return false;
+    }
+
+    /** Photos no receipt points to (and older than a day, so a scan in progress is safe) go to
+     *  the trash; trashed photos a receipt points to again (Undo, a restore) come back; the trash
+     *  is emptied after 30 days. */
+    private void pruneReceipts(Set<String> keep) {
+        long now = System.currentTimeMillis();
+        File live = receiptDir(false), trash = receiptDir(true);
+        File[] fs = live.listFiles();
+        if (fs != null) for (File f : fs) {
+            String n = f.getName();
+            if (!f.isFile() || !RECEIPT_NAME.matcher(n).matches() || keep.contains(n)) continue;
+            if (now - f.lastModified() < DAY_MS) continue;
+            moveFile(f, new File(trash, n));
+            moveFile(new File(live, thumbName(n)), new File(trash, thumbName(n)));
+        }
+        File[] ts = trash.listFiles();
+        if (ts != null) for (File f : ts) {
+            String n = f.getName();
+            if (!f.isFile()) continue;
+            String main = n.endsWith(".t.jpg") ? n.substring(0, n.length() - 6) + ".jpg" : n;
+            if (keep.contains(main)) moveFile(f, new File(live, n));
+            else if (now - f.lastModified() > 30 * DAY_MS) f.delete();
+        }
+        // orphan thumbnails
+        File[] left = live.listFiles();
+        if (left != null) for (File f : left) {
+            String n = f.getName();
+            if (n.endsWith(".t.jpg") && !new File(live, n.substring(0, n.length() - 6) + ".jpg").exists()
+                    && now - f.lastModified() > DAY_MS) f.delete();
+        }
+    }
+
+    private void receiptExportStatus(String msg) {
+        js("window.ledgerReceiptExport&&window.ledgerReceiptExport(" + JSONObject.quote(msg) + ")");
+    }
+
+    private static String csvCell(Object v) {
+        String t = v == null || v == JSONObject.NULL ? "" : String.valueOf(v);
+        if (t.startsWith("=") || t.startsWith("+") || t.startsWith("-") || t.startsWith("@")) t = "'" + t; // no formulas in Sheets/Excel
+        return "\"" + t.replace("\"", "\"\"") + "\"";
+    }
+
+    /** receipts.json + receipts.csv + photos/, in one zip at the place the user picked. */
+    private void writeReceiptZip(Uri uri, String json) {
+        int photos = 0, missing = 0;
+        try (OutputStream os = getContentResolver().openOutputStream(uri, "wt")) {
+            if (os == null) throw new Exception("couldn't open the file");
+            JSONArray arr = new JSONArray(json);
+            try (ZipOutputStream z = new ZipOutputStream(os)) {
+                z.putNextEntry(new ZipEntry("receipts.json"));
+                z.write(arr.toString(2).getBytes(StandardCharsets.UTF_8));
+                z.closeEntry();
+                StringBuilder csv = new StringBuilder("date,merchant,total,tax,refund,card,category,photo\n");
+                byte[] buf = new byte[64 * 1024];
+                Set<String> done = new HashSet<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject r = arr.optJSONObject(i);
+                    if (r == null) continue;
+                    String ph = r.optString("photo", "");
+                    File f = ph.isEmpty() ? null : receiptFile(ph, false);
+                    boolean has = f != null && f.exists();
+                    csv.append(csvCell(r.opt("date"))).append(',').append(csvCell(r.opt("merchant"))).append(',')
+                       .append(csvCell(r.opt("total"))).append(',').append(csvCell(r.opt("tax"))).append(',')
+                       .append(r.optBoolean("refund") ? "yes" : "").append(',').append(csvCell(r.opt("card"))).append(',')
+                       .append(csvCell(r.opt("catName"))).append(',').append(has ? csvCell("photos/" + ph) : "\"\"").append('\n');
+                    if (ph.isEmpty()) continue;
+                    if (!has) { missing++; continue; }
+                    if (!done.add(ph)) continue;
+                    z.putNextEntry(new ZipEntry("photos/" + ph));
+                    try (InputStream in = new java.io.FileInputStream(f)) {
+                        int n;
+                        while ((n = in.read(buf)) > 0) z.write(buf, 0, n);
+                    }
+                    z.closeEntry();
+                    photos++;
+                }
+                z.putNextEntry(new ZipEntry("receipts.csv"));
+                z.write(csv.toString().getBytes(StandardCharsets.UTF_8));
+                z.closeEntry();
+            }
+            receiptExportStatus("✓ Saved " + arr.length() + " receipt" + (arr.length() == 1 ? "" : "s") + " with "
+                    + photos + " photo" + (photos == 1 ? "" : "s") + (missing > 0 ? " (" + missing + " photo" + (missing == 1 ? " wasn't" : "s weren't") + " on this phone)" : "") + ".");
+        } catch (Throwable e) {
+            receiptExportStatus("✗ Couldn't save the export: " + e.getMessage());
         }
     }
 
@@ -717,7 +951,71 @@ public class MainActivity extends Activity {
         /** Scan a paystub or receipt: source is "camera" or "file". Answers via window.ledgerScanResult. */
         @JavascriptInterface
         public void scanDocument(final String source) {
+            scanKeep = false;
             runOnUiThread(() -> startScan(source));
+        }
+
+        /** Same, saying what is scanned: a receipt keeps its photo (the answer then has "photo"). */
+        @JavascriptInterface
+        public void scanDocumentFor(final String source, final String kind) {
+            scanKeep = "receipt".equals(kind);
+            runOnUiThread(() -> startScan(source));
+        }
+
+        /** A receipt photo as a data: URL ("" if it isn't on this phone). */
+        @JavascriptInterface
+        public String receiptPhoto(final String name, final boolean thumb) {
+            File f = receiptFile(name, thumb);
+            if (f != null && !f.exists() && thumb) f = receiptFile(name, false);
+            if (f == null || !f.exists() || f.length() > 8L * 1024 * 1024) return "";
+            try (InputStream in = new java.io.FileInputStream(f)) {
+                ByteArrayOutputStream bo = new ByteArrayOutputStream((int) f.length());
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                return "data:image/jpeg;base64," + Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP);
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        /** Drops the photo of a scan that wasn't saved. */
+        @JavascriptInterface
+        public void receiptDelete(final String name) {
+            io.execute(() -> deleteReceiptFiles(name));
+        }
+
+        /** keepJson: every photo name a receipt still points to. */
+        @JavascriptInterface
+        public void receiptPrune(final String keepJson) {
+            final Set<String> keep = new HashSet<>();
+            try {
+                JSONArray a = new JSONArray(keepJson);
+                for (int i = 0; i < a.length(); i++) keep.add(a.optString(i, ""));
+            } catch (Exception e) {
+                return; // never prune on a list we couldn't read
+            }
+            io.execute(() -> { try { pruneReceipts(keep); } catch (Exception ignored) {} });
+        }
+
+        /** "Export with photos": asks where to save a zip of the receipt records and their photos. */
+        @JavascriptInterface
+        public void receiptPhotosExport(final String json) {
+            runOnUiThread(() -> {
+                pendingZipJson = json;
+                Calendar c = Calendar.getInstance();
+                String day = String.format(java.util.Locale.US, "%04d-%02d-%02d", c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH));
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/zip");
+                i.putExtra(Intent.EXTRA_TITLE, "ledger-receipts-" + day + ".zip");
+                try {
+                    startActivityForResult(i, RECEIPT_ZIP_REQ);
+                } catch (Exception e) {
+                    pendingZipJson = null;
+                    receiptExportStatus("✗ No file picker available");
+                }
+            });
         }
 
         // ---------- AI for Analyze: Claude or Hermes ----------

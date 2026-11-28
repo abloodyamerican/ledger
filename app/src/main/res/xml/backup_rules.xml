@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android 11 and older. Everything is backed up except the encrypted Claude API key,
-     which only works on this phone anyway. -->
+     which only works on this phone anyway, and receipt photos (Google's backup is capped at
+     25 MB; photos over that would stop the budget itself from backing up). -->
 <full-backup-content>
     <exclude domain="sharedpref" path="ledger_ai.xml"/>
+    <exclude domain="file" path="receipts/"/>
 </full-backup-content>

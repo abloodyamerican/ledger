@@ -62,6 +62,8 @@ dependencies {
     implementation(libs.material)
     // on-phone text reading for paystub / receipt scans (works offline, nothing uploaded)
     implementation("com.google.mlkit:text-recognition:16.0.1")
+    // auto-crop for camera scans (runs through Google Play services, nothing uploaded)
+    implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
     // Analyze > Ask Claude (uses your own Anthropic API key)
     implementation("com.anthropic:anthropic-java:3.14.0")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")

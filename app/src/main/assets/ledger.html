@@ -140,6 +140,7 @@ const SEED = {
   notified: {},
   carryAsk: [],
   history: [],
+  receipts: [],
 };
 
 // ---------- helpers ----------
@@ -2192,6 +2193,9 @@ function quickTransport(name){
 function scanNum(tok){
   let t=String(tok||"").trim(); if(!t) return null;
   let neg=false;
+  const cr=/^(.*\d)(CR|DR)$/i.exec(t);                 // "12.00CR" = credit (negative), "12.00DR" = debit
+  if(cr){ t=cr[1]; if(cr[2].toUpperCase()==="CR") neg=true; }
+  if(/\d/.test(t)&&/[.,]/.test(t)&&/^[\d.,$()\-Oo]+$/.test(t)) t=t.replace(/[Oo]/g,"0"); // OCR "1O.50"
   if(t.startsWith("(")&&t.endsWith(")")){ neg=true; t=t.slice(1,-1); }
   t=t.split("$").join("").split(",").join("").trim();
   if(t.endsWith("-")){ neg=true; t=t.slice(0,-1); }
@@ -2231,11 +2235,25 @@ function scanSplit(row){
     const last=toks[toks.length-1], m=/^(.*[A-Za-z])(\d+\.\d\d)$/.exec(last);
     if(m) toks.splice(toks.length-1,1,m[1],m[2]);
   }
+  // OCR splits: "1, 283.99" → "1,283.99", "$ 41.07" → "41.07", "12.00 CR" → "12.00CR"
+  const tk=[];
+  toks.forEach(t=>{
+    const p=tk.length?tk[tk.length-1]:null;
+    if(p!=null&&/^\$?\(?\d{1,3},$/.test(p)&&/^\d{3}(?:[.,)\-]|$)/.test(t)){ tk[tk.length-1]=p+t; return; }
+    if(p==="$"&&/^\(?-?\d/.test(t)){ tk[tk.length-1]=t; return; }
+    if(/^(CR|DR)$/i.test(t)&&p!=null&&/\d/.test(p)&&scanNum(p)!==null){ tk[tk.length-1]=p+t; return; }
+    tk.push(t);
+  });
+  toks=tk;
   const nums=[], raw=[];
   let i=toks.length;
   while(i>0){
     const v=scanNum(toks[i-1]);
-    if(v===null) break;
+    if(v===null){
+      // "Fed Withholding 82.10 YTD 1,234.56": skip a column word between numbers
+      if(nums.length&&i>1&&/^(ytd|current|curr|cur|this|period)[:]?$/i.test(toks[i-1])&&scanNum(toks[i-2])!==null){ i--; continue; }
+      break;
+    }
     nums.unshift(v); raw.unshift(toks[i-1]); i--;
   }
   const name=toks.slice(0,i).join(" ").replace(/[:|]+$/,"").trim();
@@ -2249,8 +2267,10 @@ function scanDateIso(m,d,y){
 const SCAN_MONTHS={jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
 function scanDates(text){
   const out=[]; let m;
-  const re=/(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4}|\d{2})\b/g;
+  const re=/(?<![\d\/\-.])(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4}|\d{2})(?![\/\-.]?\d)/g;
   while((m=re.exec(text))){ const d=scanDateIso(m[1],m[2],m[3]); if(d) out.push({i:m.index,d}); }
+  const reIso=/(?<![\d\/\-.])(\d{4})[\-\/.](\d{1,2})[\-\/.](\d{1,2})(?![\/\-.]?\d)/g;  // 2026-11-05
+  while((m=reIso.exec(text))){ const d=scanDateIso(m[2],m[3],m[1]); if(d) out.push({i:m.index,d}); }
   const re2=/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/gi;
   while((m=re2.exec(text))){ const d=scanDateIso(SCAN_MONTHS[m[1].toLowerCase()],m[2],m[3]); if(d) out.push({i:m.index,d}); }
   return out.sort((a,b)=>a.i-b.i);
@@ -2371,7 +2391,7 @@ function scanTitleCase(s){
   return s.toLowerCase().replace(/\b[a-z]/g,c=>c.toUpperCase());
 }
 function parseReceipt(rows){
-  const out={merchant:"",total:null,totalGuess:false,tax:null,date:"",card:""};
+  const out={merchant:"",total:null,totalGuess:false,tax:null,date:"",card:"",refund:false};
   // merchant: first clean-looking text row near the top
   for(let i=0;i<Math.min(rows.length,10);i++){
     const r=rows[i].trim(), letters=(r.match(/[A-Za-z]/g)||[]).length;
@@ -2398,20 +2418,36 @@ function parseReceipt(rows){
     else if(/amount due|balance due|total due|amount paid|grand total/.test(l)&&!/change/.test(l)) pr=2;
     else if(/^(amount|sale amt|sale amount|purchase)\b/.test(l)) pr=1;
     if(!pr) return;
-    const v=lastNum(i); if(v==null||!(v>0)) return;
+    const v=lastNum(i); if(v==null||!v) return;
+    if(v<0&&!(pr>=2||/\btotal\b/.test(l))) return;
     if(!best||pr>best.pr||(pr===best.pr)) best={pr,v};
   });
-  if(best) out.total=Math.round(best.v*100)/100;
+  if(best){ out.total=Math.round(Math.abs(best.v)*100)/100; if(best.v<0) out.refund=true; }
   else{
     let mx=0; rows.forEach(r=>{ const sp=scanSplit(r); if(sp.money&&!/change|cash|tender/i.test(r)) sp.nums.forEach(v=>{ if(v>mx&&v<100000) mx=v; }); });
     if(mx>0){ out.total=Math.round(mx*100)/100; out.totalGuess=true; }
   }
   rows.forEach((r,i)=>{ if(out.tax==null&&/\btax\b/i.test(r)&&!/total|before|taxable/i.test(r)){ const v=lastNum(i); if(v!=null&&v>=0) out.tax=v; } });
-  for(const r of rows){ const d=scanDates(r); if(d.length){ out.date=d[0].d; break; } }
+  // date: score every date; skip Rx/refill/expiry/phone-looking ones, future dates and very old ones
+  const now=new Date(), todayN=now.getFullYear()*10000+(now.getMonth()+1)*100+now.getDate();
+  let bd=null;
+  rows.forEach((r,ri)=>{
+    const l=r.toLowerCase();
+    scanDates(r).forEach(d=>{
+      const dn=+d.d.split("-").join("");
+      let sc=-ri*0.01;
+      if(/\bdate\b/.test(l)) sc+=3;
+      if(/\b\d{1,2}:\d{2}\b/.test(r)) sc+=2;
+      if(/\brx\b|refill|\bexp\b|expir|store\s*#|\btel\b|phone|order\s*#|\bref\b|\bauth|\bbatch\b|member since|valid|return(s)? (by|until|within)|birth|\bdob\b/.test(l)) sc-=6;
+      if(dn>todayN+1) sc-=8; else if(dn<todayN-20000) sc-=4;
+      if(!bd||sc>bd.sc) bd={sc,d:d.d};
+    });
+  });
+  if(bd&&bd.sc>-4) out.date=bd.d;
   const alltxt=rows.join("\n");
-  let m=/(visa|mastercard|master card|mc|amex|american express|discover|debit|credit)\b[^0-9\n]{0,12}[x*•.\s]*(\d{4})\b/i.exec(alltxt)
-     ||/(?:ending in|ending|acct|account|card)\s*[#:]?\s*(?:[x*•.]{2,}\s*)?(\d{4})\b/i.exec(alltxt)
-     ||/[x*•]{3,}\s*(\d{4})\b/i.exec(alltxt);
+  let m=/(visa|mastercard|master card|mc|amex|american express|discover|debit|credit)\b[^0-9\n]{0,12}[x*•.\s]*(\d{4})\b(?![.,]\d)/i.exec(alltxt)
+     ||/(?:ending in|ending|acct|account|card)\s*[#:]?\s*(?:[x*•.]{2,}\s*)?(\d{4})\b(?![.,]\d)/i.exec(alltxt)
+     ||/[x*•]{3,}\s*(\d{4})\b(?![.,]\d)/i.exec(alltxt);
   if(m) out.card=(m[2]||m[1]);
   return out;
 }
@@ -2419,14 +2455,18 @@ function parseReceipt(rows){
 
 let scanCtx=null;
 function scanNorm(s){ return String(s||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim(); }
+function rcPhotoDrop(name){ try{ if(name&&window.Android&&typeof window.Android.receiptDelete==="function") window.Android.receiptDelete(name); }catch(e){} }
 function scanBack(){
-  const inSheet=scanCtx&&scanCtx.inSheet; scanCtx=null;
+  const inSheet=scanCtx&&scanCtx.inSheet;
+  if(scanCtx&&scanCtx.photo&&!scanCtx.saved) rcPhotoDrop(scanCtx.photo);   // a scan you cancelled keeps no photo
+  scanCtx=null;
   if(inSheet&&editing&&editing.tab==="stub"&&F) renderSheet(); else closeSheet();
 }
 function openScanMenu(){
   subMenu("Scan what?",[
     {label:"📄 &nbsp;Paystub",act:"scanPickJob()"},
     {label:"🧾 &nbsp;Receipt",act:"scanChooser('receipt',null,false)"},
+    {label:"🛍️ &nbsp;Saved receipts",act:"openReceipts()"},
   ]);
 }
 function scanPickJob(){
@@ -2442,7 +2482,7 @@ function scanChooser(kind,jid,inSheet){
     <div class="overlay center">
       <div class="menu" style="padding:14px">
         <div style="font-weight:700;font-size:15px;margin-bottom:4px">Scan ${kind==="paystub"?"paystub":"receipt"}</div>
-        <div class="hint" style="margin-bottom:8px">Read on your phone — nothing is uploaded. Lay it flat, good light, fill the frame.</div>
+        <div class="hint" style="margin-bottom:8px">Read on your phone — nothing is uploaded. Lay it flat, good light, fill the frame.${kind==="receipt"?" The photo is kept with the receipt, on this phone only.":""}</div>
         <button onclick="scanGo('camera')">📷 &nbsp;Take a photo</button>
         <button onclick="scanGo('file')">🖼️ &nbsp;Photo or PDF from device</button>
         <button class="d" onclick="scanBack()">Cancel</button>
@@ -2461,16 +2501,20 @@ function scanGo(source){
       <button class="d" style="margin-top:12px" onclick="scanBack()">Cancel</button>
     </div></div>`;
   scanCtx.waiting=true;
-  try{ window.Android.scanDocument(source); }catch(e){ alert("Couldn't start the scan: "+e.message); scanBack(); }
+  try{
+    if(typeof window.Android.scanDocumentFor==="function") window.Android.scanDocumentFor(source,scanCtx.kind);
+    else window.Android.scanDocument(source);
+  }catch(e){ alert("Couldn't start the scan: "+e.message); scanBack(); }
 }
 window.ledgerScanResult=function(res){
-  if(!scanCtx||!scanCtx.waiting) return;      // cancelled while the reader was running
+  if(!scanCtx||!scanCtx.waiting){ if(res&&res.photo) rcPhotoDrop(res.photo); return; }  // cancelled while the reader was running
   scanCtx.waiting=false;
+  if(res&&res.photo){ if(scanCtx.kind==="receipt") scanCtx.photo=res.photo; else rcPhotoDrop(res.photo); }
   if(!res||res.cancel){ scanBack(); return; }
   if(res.error){ alert("Couldn't read that: "+res.error); scanBack(); return; }
   const rows=scanRows(res.lines);
   if(!rows.length){ alert("No text found. Try again with better light, flat and filling the frame."); scanBack(); return; }
-  if(scanCtx.kind==="paystub") scanApplyStub(rows); else scanReceiptReview(rows);
+  if(scanCtx.kind==="paystub") scanApplyStub(rows); else scanReceiptReview(rows,scanCtx.photo||"");
 };
 
 // ---- paystub: fill the stub sheet, then the user reviews/edits it as normal ----
@@ -2565,7 +2609,11 @@ function scanBannerHTML(){
 }
 
 // ---- receipt: review, then log as an expense ----
-function scanReceiptReview(rows){
+function rcPhotoData(name,thumb){
+  try{ if(name&&window.Android&&typeof window.Android.receiptPhoto==="function"){ const d=window.Android.receiptPhoto(name,!!thumb); return d&&d.startsWith("data:image/")?d:""; } }catch(e){}
+  return "";
+}
+function scanReceiptReview(rows,photo){
   const p=parseReceipt(rows);
   S.scanMap=S.scanMap||{};
   const mem=S.scanMap[scanNorm(p.merchant)]||{};
@@ -2574,16 +2622,19 @@ function scanReceiptReview(rows){
   grp("Misc","misc",S.misc); grp("Health","health",S.health); grp("Transportation","transport",S.transport);
   grp("Bank account (direct)","cash",S.cash); grp("Credit card (charge)","credit",S.credit);
   if(!opts.length){ alert("Add a budget category or account first."); scanBack(); return; }
-  const today=new Date().toISOString().slice(0,10);
+  const today=ymd(new Date());
   const date=p.date&&p.date<=today?p.date:"";
-  scanCtx={kind:"receipt",rows,card:p.card};
+  scanCtx={kind:"receipt",rows,card:p.card,photo:photo||"",refund:!!p.refund};
+  const img=photo?rcPhotoData(photo,false):"";
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center"><div class="menu" style="padding:16px;max-height:90vh;overflow:auto">
       <div style="font-weight:700;font-size:15px;margin-bottom:4px">🧾 Receipt</div>
       <div class="hint" style="margin-bottom:10px">Check what was read, pick where it goes, then log it.${p.totalGuess?' <b style="color:var(--amber)">Total is a guess — verify it.</b>':""}</div>
+      ${p.refund?`<div class="hint" style="margin:-4px 0 10px;color:var(--amber)">This looks like a refund. <b>Keep receipt</b> saves it without logging spending; add the money back to the account yourself.</div>`:""}
+      ${img?`<img src="${img}" alt="Receipt photo" style="display:block;max-width:100%;max-height:150px;margin:0 auto 10px;border-radius:8px;object-fit:contain">`:""}
       ${fld("Merchant","rcName","text",p.merchant,"")}
-      ${fld("Amount","rcAmt","number",p.total==null?"":p.total,'placeholder="0.00"')}
-      ${p.tax!=null?`<div class="sub" style="margin:-4px 0 8px">Tax on receipt: ${fmt(p.tax)}</div>`:""}
+      ${fld(p.refund?"Refund amount":"Amount","rcAmt","number",p.total==null?"":p.total,'placeholder="0.00"')}
+      ${fld("Tax (optional)","rcTax","number",p.tax==null?"":p.tax,'placeholder="0.00"')}
       ${fld("Date","rcDate","date",date,"")}
       <label class="fld" style="margin-bottom:10px"><span>Category / account</span><select id="rcCat" onchange="scanCatChange()">${opts.join("")}</select></label>
       <label class="fld" style="margin-bottom:10px" id="rcPayWrap"><span>Paid from (optional)${p.card?` — receipt shows card ending ${esc(p.card)}`:""}</span>
@@ -2595,6 +2646,7 @@ function scanReceiptReview(rows){
       <details><summary class="hint">Show recognised text</summary><pre style="white-space:pre-wrap;font-size:11px;color:var(--dim);max-height:160px;overflow:auto">${rows.map(esc).join("\n")}</pre></details>
       <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px">
         <button class="btn ghost" style="width:auto" onclick="scanBack()">Cancel</button>
+        <button class="btn ghost" style="width:auto" onclick="scanReceiptKeep()">Keep receipt</button>
         <button class="btn" style="width:auto" onclick="scanReceiptSave()">Log</button>
       </div>
     </div></div>`;
@@ -2624,10 +2676,34 @@ function scanReceiptSave(){
   S.scanMap=S.scanMap||{};
   if(name) S.scanMap[scanNorm(name)]={tgt:cat+":"+id,pay:payFrom};
   let ts=0; if(date){ const t=new Date(date+"T12:00").getTime(); if(t&&t<=Date.now()) ts=t; }
+  const rec=scanReceiptRecord(true);
   editing={tab:"expense",cat,id};
-  F={name:name||"Receipt",amt,payFrom,ts};
+  F={name:name||"Receipt",amt,payFrom,ts,receipt:rec};
+  if(scanCtx) scanCtx.saved=true;
   scanCtx=null;
   saveExpense();
+}
+// the receipt as a record you can find later (the photo stays in the app's private folder)
+function scanReceiptRecord(logged){
+  const g=id=>document.getElementById(id), ctx=scanCtx||{};
+  const amt=parseFloat(g("rcAmt").value)||0, tx=g("rcTax")?parseFloat(g("rcTax").value):NaN;
+  const [cat,idRaw]=g("rcCat").value.split(":"), id=Number(idRaw);
+  const budget=(cat==="misc"||cat==="health"||cat==="transport");
+  const it=(S[cat]||[]).find(x=>x.id===id);
+  return {id:Date.now(),at:Date.now(),date:g("rcDate").value||ymd(new Date()),merchant:g("rcName").value.trim()||"Receipt",
+    total:Math.round(amt*100)/100,tax:isFinite(tx)&&tx>=0?Math.round(tx*100)/100:null,card:ctx.card||"",
+    cat:cat+":"+id,catName:it?it.name:"",payFrom:budget?g("rcPay").value:"",refund:!!ctx.refund,logged:!!logged,
+    text:(ctx.rows||[]).join("\n").slice(0,1000),photo:ctx.photo||""};
+}
+function addReceipt(r){ S.receipts=[r,...(S.receipts||[]).filter(x=>x.id!==r.id)].slice(0,1000); }
+function scanReceiptKeep(){
+  const amt=parseFloat(document.getElementById("rcAmt").value)||0;
+  if(!(amt>0)){ alert("Enter the amount."); return; }
+  const rec=scanReceiptRecord(false);
+  checkpoint(); addReceipt(rec);
+  if(scanCtx) scanCtx.saved=true;
+  scanCtx=null;
+  persist(); closeSheet(); render();
 }
 
 function openAddMenu(){
@@ -3263,6 +3339,7 @@ function expNameSel(v){
 function saveExpense(){
   const amt=Number(F.amt||0); if(!(amt>0)){ alert("Enter an amount."); return; }
   checkpoint();
+  if(F.receipt) addReceipt(F.receipt);
   const name=titleCase(F.name||"Expense");
   if(!S.expenseNames) S.expenseNames=[];
   if(name&&!S.expenseNames.includes(name)) S.expenseNames.push(name);
@@ -3533,10 +3610,96 @@ function openHistoryMenu(){
         <div style="font-weight:700;font-size:15px;margin-bottom:6px">History</div>
         <button onclick="openTxnHistory()">📋 &nbsp;Transactions &amp; account updates</button>
         <button onclick="openStubsPage()">🧾 &nbsp;Pay stubs</button>
+        <button onclick="openReceipts()">🛍️ &nbsp;Receipts</button>
         <button onclick="openPastMonths()">📈 &nbsp;Past months &amp; trends</button>
         <button class="d" onclick="closeSheet()">Close</button>
       </div>
     </div>`;
+}
+// ---------- receipts ----------
+let rcQuery="", rcMonth="";
+function rcMatch(r,q){
+  if(!q) return true;
+  const hay=[r.merchant,r.catName,r.card,r.date,String(r.total),r.text].join(" ").toLowerCase();
+  return q.toLowerCase().split(/\s+/).filter(Boolean).every(w=>hay.includes(w));
+}
+function rcShown(){ return (S.receipts||[]).filter(r=>(!rcMonth||String(r.date||"").startsWith(rcMonth))&&rcMatch(r,rcQuery)).sort((a,b)=>String(b.date).localeCompare(String(a.date))||b.at-a.at); }
+function openReceipts(){
+  const list=S.receipts||[];
+  const months=[...new Set(list.map(r=>String(r.date||"").slice(0,7)).filter(k=>/^\d{4}-\d\d$/.test(k)))].sort().reverse();
+  if(rcMonth&&!months.includes(rcMonth)) rcMonth="";
+  const zip=window.Android&&typeof window.Android.receiptPhotosExport==="function"&&list.some(r=>r.photo);
+  document.getElementById("sheetHost").innerHTML=`
+    <div class="overlay center" onclick="if(event.target===this)closeSheet()">
+      <div class="sheet centered" style="max-height:90vh;overflow-y:auto">
+        <h3>🛍️ Receipts</h3>
+        ${list.length?`
+        <label class="fld"><span>Search</span><input id="rcQ" type="search" placeholder="Merchant, category, card or any text" value="${esc(rcQuery)}" oninput="rcQuery=this.value;rcRenderList()"></label>
+        <label class="fld"><span>Month</span><select id="rcM" onchange="rcMonth=this.value;rcRenderList()"><option value="">All months</option>${months.map(m=>`<option value="${m}" ${m===rcMonth?"selected":""}>${monthNameOf(m)}</option>`).join("")}</select></label>
+        <div id="rcSum" class="hint" style="margin:6px 0"></div><div id="rcList"></div>`
+        :`<div class="hint">No saved receipts yet. Scan one with + → Scan paystub / receipt → Receipt, and it lands here with its photo.</div>`}
+        <div style="display:flex;justify-content:space-between;gap:10px;margin-top:14px">
+          ${zip?`<button class="btn ghost" style="width:auto" onclick="rcExport()">Export with photos</button>`:"<span></span>"}
+          <button class="btn ghost" style="width:auto" onclick="closeSheet()">Close</button>
+        </div>
+      </div>
+    </div>`;
+  if(list.length) rcRenderList();
+}
+function rcRenderList(){
+  const box=document.getElementById("rcList"), sum=document.getElementById("rcSum"); if(!box) return;
+  const shown=rcShown(), tot=shown.reduce((t,r)=>t+(r.refund?-1:1)*(Number(r.total)||0),0);
+  if(sum) sum.textContent=shown.length?`${shown.length} receipt${shown.length>1?"s":""} · ${fmt(Math.round(tot*100)/100)}`:"No receipts match.";
+  const cap=200;
+  box.innerHTML=shown.slice(0,cap).map(r=>`
+    <div class="logrow" style="cursor:pointer;align-items:center" onclick="openReceipt(${r.id})">
+      ${r.photo?`<img data-rcph="${esc(r.photo)}" alt="" style="width:34px;height:34px;object-fit:cover;border-radius:6px;flex-shrink:0;background:var(--line,#333)">`:`<span style="width:34px;text-align:center;flex-shrink:0">🧾</span>`}
+      <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.merchant)}<br><span class="d" style="font-size:11px">${esc(r.date?new Date(r.date+"T12:00").toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"}):"")}${r.catName?" · "+esc(r.catName):""}</span></span>
+      <span class="mono ${r.refund?"g":""}" style="font-weight:600">${r.refund?"+":""}${fmt(r.total)}</span>
+    </div>`).join("")+(shown.length>cap?`<div class="hint">Showing the newest ${cap}. Search or pick a month to see the rest.</div>`:"");
+  // thumbnails load one at a time so the list opens instantly
+  const imgs=[...box.querySelectorAll("img[data-rcph]")];
+  let k=0; const next=()=>{ if(k>=imgs.length||!document.body.contains(imgs[k])) return; const im=imgs[k++], d=rcPhotoData(im.getAttribute("data-rcph"),true); if(d) im.src=d; else im.style.visibility="hidden"; setTimeout(next,0); };
+  setTimeout(next,0);
+}
+function openReceipt(id){
+  const r=(S.receipts||[]).find(x=>x.id===id); if(!r){ openReceipts(); return; }
+  const img=r.photo?rcPhotoData(r.photo,false):"";
+  const paid=r.payFrom?acctName(r.payFrom):"";
+  document.getElementById("sheetHost").innerHTML=`
+    <div class="overlay center" onclick="if(event.target===this)closeSheet()">
+      <div class="sheet centered" style="max-height:90vh;overflow-y:auto">
+        <h3>${esc(r.merchant)}</h3>
+        ${img?`<img src="${img}" alt="Receipt photo" style="display:block;max-width:100%;max-height:55vh;margin:0 auto 10px;border-radius:8px;object-fit:contain">`:r.photo?`<div class="hint" style="margin-bottom:8px">The photo isn't on this phone.</div>`:""}
+        ${krow("Date",r.date?new Date(r.date+"T12:00").toLocaleDateString("en-US",{month:"long",day:"numeric",year:"numeric"}):"—")}
+        ${krow(r.refund?"Refund":"Total",fmt(r.total),r.refund?"g":"")}
+        ${r.tax!=null?krow("Tax",fmt(r.tax)):""}
+        ${r.card?krow("Card","ending "+esc(r.card)):""}
+        ${r.catName?krow("Category",esc(r.catName)):""}
+        ${paid?krow("Paid from",esc(paid)):""}
+        ${krow("Logged as spending",r.logged?"yes":"no")}
+        ${r.text?`<details style="margin-top:8px"><summary class="hint">Text read from the receipt</summary><pre style="white-space:pre-wrap;font-size:11px;color:var(--dim);max-height:200px;overflow:auto">${esc(r.text)}</pre></details>`:""}
+        <div style="display:flex;justify-content:space-between;margin-top:14px">
+          <button class="btn ghost" style="width:auto" onclick="openReceipts()">← Receipts</button>
+          <button class="btn ghost" style="width:auto;color:var(--red)" onclick="rcDelete(${r.id})">Delete</button>
+        </div>
+      </div>
+    </div>`;
+}
+function rcDelete(id){
+  if(!confirm("Delete this receipt and its photo? Spending you logged from it stays.")) return;
+  checkpoint();   // the photo is only cleared later, so Undo still brings it back
+  S.receipts=(S.receipts||[]).filter(x=>x.id!==id);
+  persist(); openReceipts();
+}
+function rcExport(){
+  try{ window.Android.receiptPhotosExport(JSON.stringify((S.receipts||[]).map(({text,...r})=>r))); }
+  catch(e){ alert("Couldn't start the export: "+e.message); }
+}
+window.ledgerReceiptExport=function(msg){ alert(msg); };
+// photos no receipt points to any more go to a trash folder (kept 30 days, so Undo or a restore can bring them back)
+function rcPrune(){
+  try{ if(window.Android&&typeof window.Android.receiptPrune==="function") window.Android.receiptPrune(JSON.stringify((S.receipts||[]).map(r=>r.photo).filter(Boolean))); }catch(e){}
 }
 // ---------- past months & trends ----------
 const CAT_LABEL={misc:"Misc",health:"Health",transport:"Transportation"};
@@ -3635,6 +3798,12 @@ function renderPastMonth(rows){
       return `<div class="logrow"><span style="flex:1;min-width:0">${esc(c.n)}${d!==null&&Math.abs(d)>=0.005?` <span class="${d>0?"r":"g"}" style="font-size:11px">${d>0?"▲":"▼"}${fmt(Math.abs(d))}</span>`:""}</span><span class="mono ${c.b>0&&c.s>c.b?"r":"d"}">${fmt(c.s)}${c.b>0?" / "+fmt(c.b):""}</span></div>`;
     }).join("");
   }).join("");
+  const tmm={};
+  (S.receipts||[]).filter(x=>String(x.date||"").startsWith(r.key)).forEach(x=>{
+    const n=String(x.merchant||"Receipt").trim(), k=n.toLowerCase();
+    const o=tmm[k]=tmm[k]||{n,t:0,c:0}; o.t+=(x.refund?-1:1)*(Number(x.total)||0); if(!x.refund) o.c++;
+  });
+  const topm=Object.values(tmm).filter(o=>o.t>0.004).sort((a,b)=>b.t-a.t).slice(0,5).map(o=>`<div class="logrow"><span style="flex:1;min-width:0">${esc(o.n)} <span class="d" style="font-size:11px">· ${o.c} receipt${o.c===1?"":"s"}</span></span><span class="mono d">${fmt(Math.round(o.t*100)/100)}</span></div>`).join("");
   const bills=(r.bills||[]).map(b=>`<div class="logrow"><span style="flex:1;min-width:0;${b.p?"":"color:var(--red)"}">${b.p?"✓":"✗"} ${esc(b.n)}</span><span class="mono d">${fmt(b.a)}</span></div>`).join("");
   const nav=(j,t)=>j>=0&&j<rows.length?`<button class="btn ghost" style="width:auto;padding:6px 14px" onclick="openPastMonths('${rows[j].key}')">${t}</button>`:`<button class="btn ghost" style="width:auto;padding:6px 14px;opacity:.35" disabled>${t}</button>`;
   document.getElementById("sheetHost").innerHTML=`
@@ -3653,6 +3822,7 @@ function renderPastMonth(rows){
         ${krow("Debt",fmt(r.debt),"r")}
         ${krow("Net worth",fmt(r.nw)+(prev?` (${r.nw-prev.nw>=0?"+":""}${fmt(c2(r.nw-prev.nw))})`:""),r.nw>=0?"g":"r",true)}
         ${cats||'<div class="hint">No spending categories.</div>'}
+        ${topm?`<div class="sec">Top merchants (from receipts)</div>${topm}`:""}
         ${bills?`<div class="sec">Bills</div>${bills}`:""}
         <div style="display:flex;justify-content:space-between;margin-top:14px"><button class="btn ghost" style="width:auto" onclick="openPastMonths()">← All months</button><button class="btn ghost" style="width:auto" onclick="closeSheet()">Close</button></div>
       </div>
@@ -4457,6 +4627,7 @@ function boot(){
   render();
   showSaveWarn();
   weeklyAutoBackup();
+  setTimeout(rcPrune,5000);
   openCarryAsk();
   setInterval(checkAlerts,30*60*1000);
 }

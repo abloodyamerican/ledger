@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android 12 and newer. Everything is backed up and moved to a new phone except the
-     encrypted Claude API key, which only works on this phone anyway. -->
+     encrypted Claude API key, which only works on this phone anyway. Receipt photos move to a
+     new phone but stay out of the cloud backup (25 MB cap). -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="ledger_ai.xml"/>
+        <exclude domain="file" path="receipts/"/>
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="ledger_ai.xml"/>
