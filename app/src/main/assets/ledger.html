@@ -2401,7 +2401,7 @@ function scanColsFromHeader(lower){
 function parseStubText(rows){
   const out={start:"",end:"",payDate:"",earnings:[],deductions:[],taxes:[],pto:[],totals:{},seen:{}};
   let sec=null, cols=null, pretax="";
-  const lbl=[["payDate",/pay date|check date|date paid|payment date|pay day/g],["start",/period begin\w*|period start\w*|pay period start|beginning date|from date/g],["end",/period end\w*|pay period end|ending date|through date/g]];
+  const lbl=[["payDate",/pay date|check date|date paid|payment date|pay day/g],["start",/per[il1]od begin\w*|per[il1]od start\w*|beginning date|from date/g],["end",/per[il1]od end\w*|ending date|through date/g]];
   rows.forEach(row=>{
     const lower=row.toLowerCase();
     // ---- dates ----
@@ -2501,7 +2501,7 @@ function parseStubText(rows){
 // distribution). Rows are split by column position, using the column header row under each title row.
 const SG_HEAD=[
   ["name",["pay","type"]],["name",["tax","code"]],["rate",["pay","rate"]],["skip",["period","start"]],["skip",["period","end"]],
-  ["skip",["acct","number"]],["skip",["account","number"]],["ytd",["year","to","date"]],["cur",["this","period"]],
+  ["name",["acct","number"]],["name",["account","number"]],["ytd",["year","to","date"]],["cur",["this","period"]],
   ["name",["description"]],["name",["desc"]],["name",["code"]],["name",["deduction"]],["name",["deductions"]],["name",["earnings"]],["name",["type"]],
   ["hours",["hours"]],["hours",["hrs"]],["hours",["units"]],["rate",["rate"]],["cur",["current"]],["ytd",["ytd"]],["cur",["amount"]],
   ["bal",["balance"]],["bal",["available"]],["taken",["taken"]],["taken",["used"]],["rem",["remaining"]],["accr",["accrued"]],["accr",["earned"]],
@@ -2511,18 +2511,71 @@ const SG_TITLE=[
   ["pto",["time","off"]],["earnings",["earnings"]],["taxes",["taxes"]],["deductions",["deductions"]],["pto",["accruals"]],["skip",["distribution"]],
 ];
 function sgWord(t){ return String(t).toLowerCase().replace(/[^a-z0-9&]/g,""); }
+// OCR misreads header words ("Cumont", "Pay Rato", "Descdptlon", "YD"), so compare loosely
+function sgFold(w){ return w.replace(/0/g,"o").replace(/[1i|]/g,"l").replace(/e/g,"o"); }
+function sgLev(a,b){
+  const m=a.length,n=b.length; if(!m) return n; if(!n) return m;
+  let prev=Array.from({length:n+1},(_,j)=>j);
+  for(let i=1;i<=m;i++){ const cur=[i]; for(let j=1;j<=n;j++) cur[j]=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1)); prev=cur; }
+  return prev[n];
+}
+function sgLike(w,target,loose){
+  if(w===target) return true;
+  if(!loose||!w) return false;
+  if(target==="ytd") return /^y[a-z0-9]{0,3}$/.test(w);
+  const A=sgFold(w), B=sgFold(target); if(A===B) return true;
+  const tol=B.length<=3?0:B.length<=5?1:B.length<=8?2:3;
+  return Math.abs(A.length-B.length)<=tol&&sgLev(A,B)<=tol;
+}
 // greedy longest match of known phrases over a row's words → [{k,x0,x1,xc}]
-function sgPhrases(toks,defs){
+function sgPhrases(toks,defs,loose){
   const w=toks.map(t=>sgWord(t.t)), found=[];
   for(let i=0;i<toks.length;){
     let hit=null;
-    for(const [k,ph] of defs){ if(ph.every((p,j)=>w[i+j]===p)&&(!hit||ph.length>hit.n)) hit={k,n:ph.length}; }
+    for(const [k,ph] of defs){ if(ph.every((p,j)=>sgLike(w[i+j],p,loose))&&(!hit||ph.length>hit.n||(ph.length===hit.n&&ph.every((p,j)=>w[i+j]===p)))) hit={k,n:ph.length}; }
     if(hit){ const a=toks[i], b=toks[i+hit.n-1]; found.push({k:hit.k,n:hit.n,x0:a.x0,x1:b.x1,xc:(a.x0+b.x1)/2}); i+=hit.n; }
     else i++;
   }
   return found;
 }
 function sgIsNum(t){ return scanNum(t.t)!==null; }
+// "vol accldet" ≈ "vol accident": same number of words, short words exact, longer ones off by a letter or two
+function scanNameClose(a,b){
+  if(!a||!b) return false;
+  const A=a.split(" "), B=b.split(" ");
+  if(A.length!==B.length) return false;
+  let diff=0;
+  for(let i=0;i<A.length;i++){
+    if(A[i]===B[i]) continue;
+    const x=sgFold(A[i]), y=sgFold(B[i]); if(x===y) continue;
+    if(Math.min(x.length,y.length)<4) return false;
+    const d=sgLev(x,y); if(d>(Math.max(x.length,y.length)>=8?2:1)) return false;
+    diff+=d;
+  }
+  return diff<=2;
+}
+// tidy OCR words: split on "|", unglue "18.18C", and read "785,40" "40,0000" "23:88" ".50.00" as decimals
+function sgClean(toks){
+  const out=[];
+  const piece=(t,a,b)=>{ const n=Math.max(1,t.t.length), w=(t.x1-t.x0)/n; return {t:t.t.slice(a,b),x0:t.x0+a*w,x1:t.x0+b*w}; };
+  toks.forEach(t=>{
+    const re=/[^|\[\]]+/g; let m;
+    while((m=re.exec(t.t))){
+      const p=piece(t,m.index,m.index+m[0].length);
+      const g=/^(-?\.?\d[\d,.:]*[.,:]\d\d)([A-Za-z].*)$/.exec(p.t);
+      if(g){ out.push(piece(p,0,g[1].length)); out.push(piece(p,g[1].length,p.t.length)); }
+      else out.push(p);
+    }
+  });
+  out.forEach(t=>{
+    let v=t.t;
+    if(/^\.\d+\.\d+$/.test(v)) v=v.slice(1);
+    if(/^\d+:\d\d$/.test(v)) v=v.replace(":",".");
+    if(/^-?\d+,(\d\d|\d{4})$/.test(v)) v=v.replace(",",".");
+    t.t=v;
+  });
+  return out.filter(t=>t.t.trim());
+}
 function parseStubGrid(grid){
   const out={start:"",end:"",payDate:"",earnings:[],deductions:[],taxes:[],pto:[],totals:{},seen:{},multi:false};
   let titles=[], band=null, summ=null;
@@ -2532,7 +2585,7 @@ function parseStubGrid(grid){
     seenKey.add(key); o._k=key; arr.push(o);
   };
   grid.forEach(row=>{
-    const toks=(row.toks||[]).filter(t=>!/^[|\[\]]+$/.test(t.t));
+    const toks=sgClean(row.toks||[]);
     if(!toks.length) return;
     const words=toks.map(t=>sgWord(t.t));
     const nNum=toks.filter(sgIsNum).length;
@@ -2559,7 +2612,7 @@ function parseStubGrid(grid){
       return;
     }
     // column header row
-    const head=nNum?[]:sgPhrases(toks,SG_HEAD);
+    const head=nNum?[]:sgPhrases(toks,SG_HEAD,true);
     if(head.length>=3&&head.some(h=>h.k==="cur"||h.k==="ytd"||h.k==="bal")&&head.some(h=>h.k==="name")){
       const subs=[];
       head.forEach(c=>{ if(c.k==="name"||!subs.length) subs.push({cols:[],nameCol:c.k==="name"?c:null}); subs[subs.length-1].cols.push(c); });
@@ -2568,7 +2621,7 @@ function parseStubGrid(grid){
         const have={};
         s.cols.forEach(c=>{
           if(c.k==="name") return;
-          if((c.k==="cur"||c.k==="ytd")&&have[c.k]) c.k=c.k==="cur"?"erCur":"erYtd"; // a second Current / YTD pair = employer
+          if((c.k==="cur"||c.k==="ytd")&&have[c.k]) c.k=have[c.k==="cur"?"erCur":"erYtd"]?"x":c.k==="cur"?"erCur":"erYtd"; // a second Current / YTD pair = employer
           have[c.k]=true;
         });
         const ts=titles.filter(t=>t.xc>=s.lo&&t.xc<s.hi).map(t=>t.k);
@@ -2667,11 +2720,23 @@ function parseStub(rows,grid){
     if(g.multi&&g.earnings.length+g.taxes.length+g.deductions.length){
       ["start","end","payDate"].forEach(k=>{ g[k]=out[k]; });
       ["gross","net","ded","tax"].forEach(k=>{ if(g.totals[k]==null&&out.totals[k]!=null) g.totals[k]=out.totals[k]; });
-      delete g.multi;
-      return g;
+      delete g.multi; g.full=true;
+      return scanFixPayDate(g,rows);
     }
   }
-  return out;
+  return scanFixPayDate(out,rows);
+}
+// a misread year ("11/27/2028") puts the pay date far from the pay period; use another dated line that fits
+function scanFixPayDate(p,rows){
+  if(!p.payDate||!p.end) return p;
+  const days=d=>(Date.parse(d)-Date.parse(p.end))/864e5, fits=d=>days(d)>=0&&days(d)<=45;
+  if(fits(p.payDate)) return p;
+  for(const r of rows){
+    if(!/\bdate\b/i.test(r)||/per[il1]od/i.test(r)) continue;
+    const d=scanDates(r).find(x=>fits(x.d));
+    if(d){ p.payDate=d.d; break; }
+  }
+  return p;
 }
 
 const SCAN_SKIP_MERCH=/^(welcome|thank|thanks|receipt|invoice|store\s*#|tel|phone|www\.|http|cashier|order|date|time|sale|transaction|customer copy|merchant copy)/i;
@@ -2825,17 +2890,27 @@ function scanApplyStub(rows,grid){
   if(!(inSheet&&editing&&editing.tab==="stub"&&F)) openStub(jid);
   const j=S.jobs.find(x=>x.id===jid);
   const used=new Set(), unmatched=[];
-  const take=(arr,key,name)=>{
-    const n=scanNorm(name);
-    let r=arr.find(x=>!used.has(x)&&scanNorm(x[key])===n);
-    if(!r) r=arr.find(x=>!used.has(x)&&scanNorm(x[key])&&n&&(scanNorm(x[key]).startsWith(n)||n.startsWith(scanNorm(x[key]))));
-    if(r) used.add(r);
-    return r||null;
+  // match scanned names to the saved lines: exact, then prefix, then close spelling ("Vol Accldet"),
+  // each pass over every scanned line first, so a near-miss never takes a line another one matches exactly
+  const pre=new Map();
+  const plan=(arr,key,items,nameOf)=>{
+    const tests=[(a,b)=>a===b,(a,b)=>a&&b&&(a.startsWith(b)||b.startsWith(a)),scanNameClose];
+    tests.forEach(tf=>items.forEach(it=>{
+      if(pre.has(it)) return;
+      const n=scanNorm(nameOf(it));
+      const r=arr.find(x=>!used.has(x)&&tf(scanNorm(x[key]),n));
+      if(r){ used.add(r); pre.set(it,r); }
+    }));
   };
+  const take=(arr,key,name,it)=>pre.get(it)||null;
   if(p.start) F.start=p.start; if(p.end) F.end=p.end; if(p.payDate){ F.payDate=p.payDate; stSeedPrior(); }
+  plan(F.earnings,"name",p.earnings,e=>e.name);
+  plan(F.deductions,"name",p.deductions,d=>d.name);
+  plan(F.taxes,"name",p.taxes,t=>t.name);
+  plan(F.pto,"plan",p.pto,t=>t.plan);
   if(p.earnings.length){
     p.earnings.forEach(e=>{
-      let row=take(F.earnings,"name",e.name);
+      let row=take(F.earnings,"name",e.name,e);
       if(!row){ row={...ST_BLANK.earnings,name:e.name,jobTitle:j.title||"",_pYtd:0}; F.earnings.push(row); used.add(row); }
       let {hours,rate}=e;
       if(e.pair&&row.rate>0){ // the saved rate decides which figure is the rate
@@ -2849,7 +2924,7 @@ function scanApplyStub(rows,grid){
   }
   if(p.deductions.length||p.seen.deductions){
     p.deductions.forEach(d=>{
-      let row=take(F.deductions,"name",d.name);
+      let row=take(F.deductions,"name",d.name,d);
       if(!row){ row={...ST_BLANK.deductions,name:d.name}; F.deductions.push(row); used.add(row); }
       if(d.pretax&&!row.pretax) row.pretax=d.pretax;
       row.eeCur=d.eeCur; row._eeMan=true;
@@ -2857,19 +2932,19 @@ function scanApplyStub(rows,grid){
       if(d.erCur!=null){ row.erCur=d.erCur; row._erMan=true; }
       if(d.erYtd!=null) row.erYtd=d.erYtd;
     });
-    F.deductions.forEach(x=>{ if(!used.has(x)) unmatched.push(x.name||"(deduction)"); });
+    F.deductions.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(deduction)"); if(p.full){ x.eeCur=0; x._eeMan=true; x.erCur=0; x._erMan=true; x.eeYtd=r2(x._pYtdEE||0); x._eeyMan=false; } } });
   }
   if(p.taxes.length||p.seen.taxes){
     p.taxes.forEach(t=>{
-      let row=take(F.taxes,"name",t.name);
+      let row=take(F.taxes,"name",t.name,t);
       if(!row){ row={...ST_BLANK.taxes,name:t.name}; F.taxes.push(row); used.add(row); }
       row.cur=t.cur; row._man=true;
       if(t.ytd!=null){ row.ytd=t.ytd; row._ytdMan=true; } else { row.ytd=r2((row._pYtd||0)+row.cur); row._ytdMan=false; }
     });
-    F.taxes.forEach(x=>{ if(!used.has(x)) unmatched.push(x.name||"(tax)"); });
+    F.taxes.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(tax)"); if(p.full){ x.cur=0; x._man=true; x.ytd=r2(x._pYtd||0); x._ytdMan=false; } } });
   }
   p.pto.forEach(t=>{
-    let row=take(F.pto,"plan",t.plan);
+    let row=take(F.pto,"plan",t.plan,t);
     if(!row){ row={...ST_BLANK.pto,plan:t.plan}; F.pto.push(row); used.add(row); }
     row.taken=t.taken; row.cur=t.cur; row.bal=t.bal;
   });
@@ -2880,7 +2955,7 @@ function scanApplyStub(rows,grid){
   if(t.tax) chk("Taxes",s.tax,t.tax[0]);
   if(t.ded) chk("Deductions",s.eeDed,t.ded[0]);
   if(t.net) chk("Net pay",s.cur.net,t.net[0]);
-  F.scan={checks,unmatched,raw:rows,counts:{e:p.earnings.length,d:p.deductions.length,t:p.taxes.length}};
+  F.scan={checks,unmatched,full:!!p.full,raw:rows,counts:{e:p.earnings.length,d:p.deductions.length,t:p.taxes.length}};
   scanCtx=null;
   renderSheet();
 }
@@ -2888,7 +2963,7 @@ function scanBannerHTML(){
   if(!F||!F.scan) return "";
   const sc=F.scan;
   const chk=sc.checks.map(c=>`<div class="sub" style="color:var(--${c.ok?"green":"amber"})">${c.ok?"✓":"⚠"} ${c.label}: read ${fmt(c.read)}${c.ok?"":` · stub says ${fmt(c.printed)}`}</div>`).join("");
-  const un=sc.unmatched.length?`<div class="sub" style="color:var(--amber)">Not found on the scan (left as estimates / zeroed): ${sc.unmatched.map(esc).join(", ")}</div>`:"";
+  const un=sc.unmatched.length?`<div class="sub" style="color:var(--amber)">${sc.full?"Not on this stub, so set to 0 (delete any you no longer use)":"Not found on the scan (left as estimates / zeroed)"}: ${sc.unmatched.map(esc).join(", ")}</div>`:"";
   return `<div style="width:100%;border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px">
     <div style="font-weight:700;font-size:13px">📷 Scanned — read ${sc.counts.e} earnings, ${sc.counts.d} deductions, ${sc.counts.t} taxes</div>
     <div class="hint" style="margin:4px 0">Check every amount against the paper before saving. OCR can misread digits.</div>
