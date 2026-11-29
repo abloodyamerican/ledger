@@ -2546,8 +2546,10 @@ function parseStubGrid(grid){
       });
       summ=cols; band=null; return;
     }
-    if(summ&&nNum&&/^(current|this|ytd|year)/.test(words[0]||"")){
-      if(words[0]==="current"||words[0]==="this"){
+    if(summ&&nNum){
+      // the first figures row is CURRENT (its label may be cut off at the photo's edge), then YTD
+      if(!summ.done&&!/^(ytd|year)/.test(words[0]||"")){
+        summ.done=true;
         toks.filter(sgIsNum).forEach(t=>{
           const xc=(t.x0+t.x1)/2; let best=null;
           summ.forEach(c=>{ const d=Math.abs(c.xc-xc); if(!best||d<best.d) best={c,d}; });
