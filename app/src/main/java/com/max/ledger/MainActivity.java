@@ -16,6 +16,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
+import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.pdf.PdfRenderer;
 import android.media.ExifInterface;
@@ -425,20 +426,47 @@ public class MainActivity extends Activity {
 
             rec = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
             JSONArray lines = new JSONArray();
-            int yOffset = 0;
+            int yOffset = 0, pg = 0;
             for (Bitmap b : pages) {
                 Text text = Tasks.await(rec.process(InputImage.fromBitmap(b, 0)));
+                // A photo that came out sideways or upside down (the phone guessed the wrong way up):
+                // read it again turned upright, which reads tables more reliably.
+                int turn = uprightTurn(text);
+                if (turn != 0) {
+                    try {
+                        Text again = Tasks.await(rec.process(InputImage.fromBitmap(b, turn)));
+                        if (textLength(again) >= textLength(text) * 0.8) text = again;
+                    } catch (Exception ignored) {}
+                } else if (textLength(text) < 40) {
+                    // next to nothing read: the text may be sideways and missed, so try both quarter turns
+                    for (int q : new int[]{90, 270}) {
+                        try {
+                            Text again = Tasks.await(rec.process(InputImage.fromBitmap(b, q)));
+                            if (textLength(again) > textLength(text)) text = again;
+                        } catch (Exception ignored) {}
+                    }
+                }
                 for (Text.TextBlock block : text.getTextBlocks()) {
                     for (Text.Line line : block.getLines()) {
                         Rect r = line.getBoundingBox();
                         if (r == null) continue;
-                        lines.put(new JSONObject()
+                        JSONObject o = new JSONObject()
                                 .put("t", line.getText())
                                 .put("x0", r.left).put("y0", r.top + yOffset)
-                                .put("x1", r.right).put("y1", r.bottom + yOffset));
+                                .put("x1", r.right).put("y1", r.bottom + yOffset)
+                                .put("pg", pg);
+                        // corner points in reading order (page coordinates), so the app can square up tilted text
+                        Point[] cp = line.getCornerPoints();
+                        if (cp != null && cp.length == 4) {
+                            JSONArray pts = new JSONArray();
+                            for (Point q : cp) pts.put(q.x).put(q.y);
+                            o.put("pts", pts);
+                        }
+                        lines.put(o);
                     }
                 }
-                yOffset += b.getHeight() + 200; // keep pages apart so rows never merge
+                yOffset += Math.max(b.getWidth(), b.getHeight()) + 200; // keep pages apart so rows never merge
+                pg++;
                 b.recycle();
             }
             JSONObject out = new JSONObject().put("lines", lines);
@@ -454,6 +482,35 @@ public class MainActivity extends Activity {
             if (pdfCopy != null) pdfCopy.delete();
             if (deleteAfter != null) for (File f : deleteAfter) f.delete(); // the camera's original isn't kept
         }
+    }
+
+    private static int textLength(Text t) {
+        int n = 0;
+        for (Text.TextBlock bl : t.getTextBlocks()) n += bl.getText().replaceAll("\\s", "").length();
+        return n;
+    }
+
+    /** Which way to turn the image (0, 90, 180 or 270, as InputImage rotation) so its text reads
+     *  left to right, from the direction of the recognised lines weighted by their length. */
+    private static int uprightTurn(Text t) {
+        double sx = 0, sy = 0;
+        for (Text.TextBlock bl : t.getTextBlocks()) {
+            for (Text.Line ln : bl.getLines()) {
+                Point[] p = ln.getCornerPoints();
+                if (p == null || p.length < 2) continue;
+                double dx = p[1].x - p[0].x, dy = p[1].y - p[0].y, len = Math.hypot(dx, dy);
+                if (len <= 0) continue;
+                int w = ln.getText().length();
+                sx += dx / len * w;
+                sy += dy / len * w;
+            }
+        }
+        if (sx == 0 && sy == 0) return 0;
+        double deg = Math.toDegrees(Math.atan2(sy, sx)); // 0 = upright, 90 = text runs down the image
+        if (deg > 45 && deg <= 135) return 270;
+        if (deg < -45 && deg >= -135) return 90;
+        if (Math.abs(deg) > 135) return 180;
+        return 0;
     }
 
     // ---------- receipt photos ----------
