@@ -2544,16 +2544,32 @@ function scanNameClose(a,b){
   if(!a||!b) return false;
   const A=a.split(" "), B=b.split(" ");
   if(A.length!==B.length) return false;
-  let diff=0;
+  let diff=0, short=false;
   for(let i=0;i<A.length;i++){
     if(A[i]===B[i]) continue;
     const x=sgFold(A[i]), y=sgFold(B[i]); if(x===y) continue;
-    if(Math.min(x.length,y.length)<4) return false;
+    if(Math.min(x.length,y.length)<4){   // "wth stipend" ≈ "wfh stipend": one short word, one letter, rest exact
+      if(A.length<2||x.length<3||x.length!==y.length||sgLev(x,y)>1||short) return false;
+      short=true; diff+=1; continue;
+    }
     const d=sgLev(x,y); if(d>(Math.max(x.length,y.length)>=8?2:1)) return false;
     diff+=d;
   }
-  return diff<=2;
+  return short?diff===1:diff<=2;
 }
+// "Active and Fit" = "Active&Fit": drop small joining words and spaces
+function scanNameCompact(s){ return scanNorm(s).split(" ").filter(w=>!["and","the","of","n"].includes(w)).join(""); }
+// what a pay line is, whatever the stub calls it: "OT 1" / "OT Premium" / "Overtime", "Base" / "Regular Pay-Hourly"
+function scanPayKind(s){
+  const n=" "+scanNorm(s)+" ";
+  if(/ (ot|overtime|o t|ovt) /.test(n)) return "overtime";
+  if(/ (dt|double time|doubletime) /.test(n)) return "doubletime";
+  if(/ (wfh|wth|work from home|remote work) /.test(n)) return "wfh";
+  if(/ (base|regular|reg|salary|straight time) /.test(n)||/ hourly $/.test(n)) return "regular";
+  return "";
+}
+const SCAN_GENERIC=new Set(["pay","tax","taxes","the","and","of","ee","er","emp","employee","employer","plan","ins","insurance","income","state","federal","fed","stipend","allowance","basic","vol","voluntary","hourly","premium","deduction","deductions","total","amount","withholding","wh"]);
+function scanNameWords(s){ return scanNorm(s).split(" ").filter(w=>w.length>=3&&!SCAN_GENERIC.has(w)).map(w=>sgFold(w)); }
 // tidy OCR words: split on "|", unglue "18.18C", and read "785,40" "40,0000" "23:88" ".50.00" as decimals
 function sgClean(toks){
   const out=[];
@@ -2889,29 +2905,62 @@ function scanApplyStub(rows,grid){
   const jid=scanCtx.jid, inSheet=scanCtx.inSheet;
   if(!(inSheet&&editing&&editing.tab==="stub"&&F)) openStub(jid);
   const j=S.jobs.find(x=>x.id===jid);
-  const used=new Set(), unmatched=[];
+  const used=new Set(), unmatched=[], um=[];
   // match scanned names to the saved lines: exact, then prefix, then close spelling ("Vol Accldet"),
   // each pass over every scanned line first, so a near-miss never takes a line another one matches exactly
   const pre=new Map();
-  const plan=(arr,key,items,nameOf)=>{
-    const tests=[(a,b)=>a===b,(a,b)=>a&&b&&(a.startsWith(b)||b.startsWith(a)),scanNameClose];
+  S.stubMap=S.stubMap||{};
+  const remembered=(S.stubMap[jid]=S.stubMap[jid]||{});
+  const plan=(arr,key,items,nameOf,kind)=>{
+    const mem=remembered[kind]||{};
+    const tests=[
+      (a,b)=>mem[b]!=null&&a===mem[b],                         // a match you picked on an earlier scan
+      (a,b)=>a===b,
+      (a,b)=>a&&b&&scanNameCompact(a)===scanNameCompact(b),
+      (a,b)=>a&&b&&(a.startsWith(b)||b.startsWith(a)),
+      scanNameClose,
+    ];
+    if(kind==="earnings") tests.push((a,b)=>{ const k=scanPayKind(a); return !!k&&k===scanPayKind(b); });
     tests.forEach(tf=>items.forEach(it=>{
       if(pre.has(it)) return;
       const n=scanNorm(nameOf(it));
       const r=arr.find(x=>!used.has(x)&&tf(scanNorm(x[key]),n));
       if(r){ used.add(r); pre.set(it,r); }
     }));
+    // last: one distinctive word in common ("Phone's typing" ~ "Phone Stipend"), only when it points one way
+    const share=(a,b)=>{ const B=scanNameWords(b); return scanNameWords(a).some(w=>B.includes(w)); };
+    const leftItems=items.filter(it=>!pre.has(it)), leftRows=arr.filter(x=>!used.has(x)&&x[key]);
+    leftItems.forEach(it=>{
+      const rs=leftRows.filter(x=>!used.has(x)&&share(x[key],nameOf(it)));
+      if(rs.length!==1) return;
+      if(leftItems.filter(o=>!pre.has(o)&&share(rs[0][key],nameOf(o))).length!==1) return;
+      used.add(rs[0]); pre.set(it,rs[0]);
+    });
   };
+  // the same pay type printed twice (week 1 and week 2 of a biweekly stub) is one line: add them up,
+  // unless you keep two saved lines with that name
+  const merged=[];
+  p.earnings.forEach(e=>{
+    const n=scanNorm(e.name), same=x=>{ const m=scanNorm(x); return m===n||scanNameClose(m,n); };
+    const h=merged.find(x=>same(x.name));
+    if(!h||F.earnings.filter(x=>same(x.name)).length>1){ merged.push({...e}); return; }
+    const hrs=r2((h.hours||0)+(e.hours||0)), cur=r2((h.cur||0)+(e.cur||0));
+    const rate=(h.rate&&e.rate&&Math.abs(h.rate-e.rate)>0.0006)?(hrs?Math.round(cur/hrs*10000)/10000:h.rate):(h.rate||e.rate);
+    h.hours=hrs; h.cur=cur; h.rate=rate; delete h.pair;
+    if(e.ytd!=null) h.ytd=r2((h.ytd||0)+e.ytd);
+  });
+  p.earnings=merged;
+  const added=[];
   const take=(arr,key,name,it)=>pre.get(it)||null;
   if(p.start) F.start=p.start; if(p.end) F.end=p.end; if(p.payDate){ F.payDate=p.payDate; stSeedPrior(); }
-  plan(F.earnings,"name",p.earnings,e=>e.name);
-  plan(F.deductions,"name",p.deductions,d=>d.name);
-  plan(F.taxes,"name",p.taxes,t=>t.name);
-  plan(F.pto,"plan",p.pto,t=>t.plan);
+  plan(F.earnings,"name",p.earnings,e=>e.name,"earnings");
+  plan(F.deductions,"name",p.deductions,d=>d.name,"deductions");
+  plan(F.taxes,"name",p.taxes,t=>t.name,"taxes");
+  plan(F.pto,"plan",p.pto,t=>t.plan,"pto");
   if(p.earnings.length){
     p.earnings.forEach(e=>{
       let row=take(F.earnings,"name",e.name,e);
-      if(!row){ row={...ST_BLANK.earnings,name:e.name,jobTitle:j.title||"",_pYtd:0}; F.earnings.push(row); used.add(row); }
+      if(!row){ row={...ST_BLANK.earnings,name:e.name,jobTitle:j.title||"",_pYtd:0}; F.earnings.push(row); used.add(row); added.push({k:"earnings",name:e.name}); }
       let {hours,rate}=e;
       if(e.pair&&row.rate>0){ // the saved rate decides which figure is the rate
         const [a,b]=e.pair;
@@ -2920,28 +2969,28 @@ function scanApplyStub(rows,grid){
       row.hours=hours||0; row.rate=rate||0; row.cur=e.cur; row._curMan=true;
       if(e.ytd!=null){ row.ytd=e.ytd; row._ytdMan=true; } else { row.ytd=r2((row._pYtd||0)+row.cur); row._ytdMan=false; }
     });
-    F.earnings.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(earning)"); x.hours=0; x.cur=0; x._curMan=true; x.ytd=r2(x._pYtd||0); } });
+    F.earnings.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(earning)"); um.push({k:"earnings",name:x.name}); x.hours=0; x.cur=0; x._curMan=true; x.ytd=r2(x._pYtd||0); } });
   }
   if(p.deductions.length||p.seen.deductions){
     p.deductions.forEach(d=>{
       let row=take(F.deductions,"name",d.name,d);
-      if(!row){ row={...ST_BLANK.deductions,name:d.name}; F.deductions.push(row); used.add(row); }
+      if(!row){ row={...ST_BLANK.deductions,name:d.name}; F.deductions.push(row); used.add(row); added.push({k:"deductions",name:d.name}); }
       if(d.pretax&&!row.pretax) row.pretax=d.pretax;
       row.eeCur=d.eeCur; row._eeMan=true;
       if(d.eeYtd!=null){ row.eeYtd=d.eeYtd; row._eeyMan=true; } else { row.eeYtd=r2((row._pYtdEE||0)+row.eeCur); row._eeyMan=false; }
       if(d.erCur!=null){ row.erCur=d.erCur; row._erMan=true; }
       if(d.erYtd!=null) row.erYtd=d.erYtd;
     });
-    F.deductions.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(deduction)"); if(p.full){ x.eeCur=0; x._eeMan=true; x.erCur=0; x._erMan=true; x.eeYtd=r2(x._pYtdEE||0); x._eeyMan=false; } } });
+    F.deductions.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(deduction)"); um.push({k:"deductions",name:x.name}); if(p.full){ x.eeCur=0; x._eeMan=true; x.erCur=0; x._erMan=true; x.eeYtd=r2(x._pYtdEE||0); x._eeyMan=false; } } });
   }
   if(p.taxes.length||p.seen.taxes){
     p.taxes.forEach(t=>{
       let row=take(F.taxes,"name",t.name,t);
-      if(!row){ row={...ST_BLANK.taxes,name:t.name}; F.taxes.push(row); used.add(row); }
+      if(!row){ row={...ST_BLANK.taxes,name:t.name}; F.taxes.push(row); used.add(row); added.push({k:"taxes",name:t.name}); }
       row.cur=t.cur; row._man=true;
       if(t.ytd!=null){ row.ytd=t.ytd; row._ytdMan=true; } else { row.ytd=r2((row._pYtd||0)+row.cur); row._ytdMan=false; }
     });
-    F.taxes.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(tax)"); if(p.full){ x.cur=0; x._man=true; x.ytd=r2(x._pYtd||0); x._ytdMan=false; } } });
+    F.taxes.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(tax)"); um.push({k:"taxes",name:x.name}); if(p.full){ x.cur=0; x._man=true; x.ytd=r2(x._pYtd||0); x._ytdMan=false; } } });
   }
   p.pto.forEach(t=>{
     let row=take(F.pto,"plan",t.plan,t);
@@ -2955,7 +3004,7 @@ function scanApplyStub(rows,grid){
   if(t.tax) chk("Taxes",s.tax,t.tax[0]);
   if(t.ded) chk("Deductions",s.eeDed,t.ded[0]);
   if(t.net) chk("Net pay",s.cur.net,t.net[0]);
-  F.scan={checks,unmatched,full:!!p.full,raw:rows,counts:{e:p.earnings.length,d:p.deductions.length,t:p.taxes.length}};
+  F.scan={checks,unmatched,full:!!p.full,jid,added,um:um.filter(x=>x.name),raw:rows,counts:{e:p.earnings.length,d:p.deductions.length,t:p.taxes.length}};
   scanCtx=null;
   renderSheet();
 }
@@ -2967,9 +3016,47 @@ function scanBannerHTML(){
   return `<div style="width:100%;border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px">
     <div style="font-weight:700;font-size:13px">📷 Scanned — read ${sc.counts.e} earnings, ${sc.counts.d} deductions, ${sc.counts.t} taxes</div>
     <div class="hint" style="margin:4px 0">Check every amount against the paper before saving. OCR can misread digits.</div>
-    ${chk||'<div class="sub">No printed totals found to cross-check.</div>'}${un}
+    ${chk||'<div class="sub">No printed totals found to cross-check.</div>'}${un}${scanPickHTML()}
     <details style="margin-top:6px"><summary class="hint">Show recognised text</summary><pre style="white-space:pre-wrap;font-size:11px;color:var(--dim);max-height:200px;overflow:auto">${sc.raw.map(esc).join("\n")}</pre></details>
   </div>`;
+}
+
+// a new line from the stub that is really one you already had: pick it once, and later scans remember
+function scanPickHTML(){
+  const sc=F&&F.scan; if(!sc||!sc.added||!sc.um) return "";
+  const rows=sc.added.map((a,i)=>{
+    const olds=sc.um.filter(u=>u.k===a.k);
+    if(!olds.length) return "";
+    return `<div style="display:flex;gap:6px;align-items:center;margin-top:4px"><span class="sub" style="flex:1;min-width:0">${esc(a.name)}</span>
+      <select style="flex:1;min-width:0" onchange="scanMerge(${i},this.value)"><option value="">New line</option>${olds.map(u=>`<option value="${esc(u.name)}">Same as ${esc(u.name)}</option>`).join("")}</select></div>`;
+  }).join("");
+  return rows?`<div style="margin-top:8px"><div class="sub" style="font-weight:600">New on this stub. Same as a line you had?</div>${rows}</div>`:"";
+}
+function scanMerge(i,oldName){
+  const sc=F&&F.scan; if(!sc||!oldName) return;
+  const a=sc.added[i]; if(!a) return;
+  const arr=F[a.k], nw=arr.find(x=>x.name===a.name), old=arr.find(x=>x.name===oldName&&x!==nw);
+  if(!nw||!old) return;
+  if(a.k==="earnings"){
+    Object.assign(old,{hours:nw.hours,rate:nw.rate,cur:nw.cur,_curMan:true});
+    if(nw._ytdMan){ old.ytd=nw.ytd; old._ytdMan=true; } else { old.ytd=r2((old._pYtd||0)+old.cur); old._ytdMan=false; }
+  }else if(a.k==="deductions"){
+    Object.assign(old,{eeCur:nw.eeCur,_eeMan:true,erCur:nw.erCur,_erMan:nw._erMan});
+    if(nw.pretax&&!old.pretax) old.pretax=nw.pretax;
+    if(nw._eeyMan){ old.eeYtd=nw.eeYtd; old._eeyMan=true; } else { old.eeYtd=r2((old._pYtdEE||0)+old.eeCur); old._eeyMan=false; }
+    if(nw.erYtd!=null) old.erYtd=nw.erYtd;
+  }else{
+    Object.assign(old,{cur:nw.cur,_man:true});
+    if(nw._ytdMan){ old.ytd=nw.ytd; old._ytdMan=true; } else { old.ytd=r2((old._pYtd||0)+old.cur); old._ytdMan=false; }
+  }
+  arr.splice(arr.indexOf(nw),1);
+  S.stubMap=S.stubMap||{}; const m=(S.stubMap[sc.jid]=S.stubMap[sc.jid]||{}); (m[a.k]=m[a.k]||{})[scanNorm(a.name)]=scanNorm(oldName);
+  persist();
+  sc.added.splice(i,1);
+  sc.um=sc.um.filter(u=>!(u.k===a.k&&u.name===oldName));
+  const ui=sc.unmatched.indexOf(oldName); if(ui>=0) sc.unmatched.splice(ui,1);
+  stAutofill();
+  renderSheet();
 }
 
 // ---- receipt: review, then log as an expense ----
