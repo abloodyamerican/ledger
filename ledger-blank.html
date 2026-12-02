@@ -4137,9 +4137,61 @@ function autoSite(u){ return String(u||"").replace(/^[a-z]+:\/\//i,"").replace(/
 function autoEligible(k,x){ return !!(AUTO_KINDS[k]&&x&&x.url&&(k!=="monthly"||(x.debt||0)>0)); }
 function autoItem(k,x){ const l4=String(x.last4||"").replace(/\D/g,""); return {key:autoKey(k,x.id),url:x.url||"",name:x.name||"",last4:l4.length===4?l4:""}; }
 function autoOnList(st){
-  st=st||autoStatus(); const out=[];
-  Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{ if(st[autoKey(k,x.id)]&&autoEligible(k,x)) out.push(autoItem(k,x)); }));
+  st=st||autoStatus(); const out=[], ast=appStatusAll();
+  Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{ if(st[autoKey(k,x.id)]&&autoEligible(k,x)&&linkKind(k,x,ast)!=="app") out.push(autoItem(k,x)); }));
   return out;
+}
+// ---------- Auto update from an app ----------
+// When an account's link opens an app (not a website), Ledger opens that app, reads the
+// balance off its screen with Android's accessibility service and comes back. Which amount
+// is the balance, and the App/Website choice, are kept on the phone, not in S.
+function hasAppRead(){ return !!(hasAuto()&&typeof window.Android.appStatus==="function"); }
+let APP_ST=null, APP_ST_AT=0;
+function appStatusAll(){
+  if(!hasAppRead()) return {};
+  if(APP_ST&&Date.now()-APP_ST_AT<400) return APP_ST;
+  let o={}; try{ o=JSON.parse(window.Android.appStatus()||"{}"); if(!isObj(o)) o={}; }catch(e){ o={}; }
+  APP_ST=o; APP_ST_AT=Date.now(); return o;
+}
+const LINK_INFO={};
+function linkInfo(u){
+  u=String(u||""); if(!hasAppRead()||!u) return {kind:"site"};
+  if(!LINK_INFO[u]){ try{ const o=JSON.parse(window.Android.appLinkInfo(u)||"{}"); LINK_INFO[u]=isObj(o)&&o.kind?o:{kind:"site"}; }catch(e){ LINK_INFO[u]={kind:"site"}; } }
+  return LINK_INFO[u];
+}
+function linkKind(k,x,ast){
+  if(!hasAppRead()) return "site";
+  const a=(ast||appStatusAll())[autoKey(k,x.id)]||{};
+  if(a.mode==="app"||a.mode==="site") return a.mode;
+  return linkInfo(x.url).kind==="app"?"app":"site";
+}
+function autoRefreshBox(){ const el=document.getElementById("autoBox"); if(el) el.outerHTML=autoBlockHTML(); }
+function autoSetMode(m){
+  const t=editing.tab, it=editing.item; if(!it) return;
+  window.Android.appSetMode(autoKey(t,it.id),m); APP_ST=null; autoRefreshBox();
+}
+function appBlockInner(t,it,a,li,btn){
+  const app=esc(li.label||"the app");
+  if(!a.on) return `<div style="font-size:13px;margin-bottom:6px">Read the balance from ${app}?</div>
+    <div class="hint">Ledger opens ${app}, reads the balance off its screen and comes back. The first time, you pick which amount is the balance. It needs Android's accessibility permission once, and Ledger walks you through it. It only looks at the app it just opened, and keeps only the amount.</div>
+    <div style="display:flex;gap:8px;margin-top:8px">${btn("Turn on","appTurnOn()","")}</div>`;
+  const when=a.lastAt?agoText(a.lastAt):"not yet";
+  const line=!a.lastAt?`Not read yet. Tap Update now${a.picked?"":" and pick which amount is the balance"}.`:
+    a.lastOk?`Last updated ${esc(when)}.`:`Last try ${esc(when)}${a.lastMsg?": "+esc(a.lastMsg):""}`;
+  return `<div style="font-size:13px">On for ${app}</div><div class="hint" style="margin-top:4px">${line}</div>
+    <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">${btn("Update now","appRunOne()","")}${btn("Pick balance again","appTeachOne()")}${btn("Turn off","appTurnOffOne()")}</div>`;
+}
+function appTurnOn(){ const t=editing.tab, it=editing.item; if(!it) return; closeSheet(); window.Android.appTurnOn(autoKey(t,it.id),it.url||"",it.name||""); }
+function appRunOne(){ const t=editing.tab, it=editing.item; if(!it) return; closeSheet(); window.Android.appRun(autoKey(t,it.id),it.url||"",it.name||""); }
+function appTeachOne(){ const t=editing.tab, it=editing.item; if(!it) return; closeSheet(); window.Android.appTeach(autoKey(t,it.id),it.url||"",it.name||""); }
+function appTurnOffOne(){
+  const t=editing.tab, it=editing.item; if(!it) return;
+  if(!confirm(`Stop reading ${it.name||"this account"}'s balance from the app?`)) return;
+  window.Android.appTurnOff(autoKey(t,it.id)); APP_ST=null; autoRefreshBox();
+}
+function appRunKey(key){
+  const i=key.indexOf(":"), k=key.slice(0,i), id=Number(key.slice(i+1)), x=(S[k]||[]).find(y=>y.id===id); if(!x) return;
+  closeSheet(); window.Android.appRun(key,x.url||"",x.name||"");
 }
 function autoBlockHTML(){
   const t=editing&&editing.tab, it=editing&&editing.item;
@@ -4147,17 +4199,26 @@ function autoBlockHTML(){
   if(t==="monthly"&&!((it.debt||0)>0)) return "";
   const box=inner=>`<div id="autoBox" style="width:100%;padding:10px;background:var(--panel2);border:1px solid var(--line);border-radius:10px">
     <div style="font-size:10px;text-transform:uppercase;letter-spacing:1px;color:var(--green);margin-bottom:6px">⚡ Auto update balance</div>${inner}</div>`;
-  if(!it.url) return box(`<div class="hint">Add the site link above and Save, then Ledger can sign in there and read the balance for you.</div>`);
+  if(!it.url) return box(`<div class="hint">Add the site or app link above and Save, then Ledger can read the balance for you.</div>`);
   const st=autoStatus()[autoKey(t,it.id)], site=autoSite(it.url);
   const btn=(label,fn,cls)=>`<button class="btn ${cls||"ghost"}" style="width:auto;padding:6px 12px;font-size:12px" onclick="${fn}">${label}</button>`;
-  if(!st) return box(`<div style="font-size:13px;margin-bottom:6px">Turn on auto update from ${esc(site)}?</div>
+  let pick="";
+  if(hasAppRead()){
+    const ast=appStatusAll(), a=ast[autoKey(t,it.id)]||{}, li=linkInfo(it.url), kind=linkKind(t,it,ast);
+    const sw=kind==="app"?"site":"app";
+    pick=`<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <div class="hint" style="flex:1;min-width:0">Link opens: <b>${kind==="app"?esc(li.label||"an app"):"a website"}</b>${a.mode?" (your choice)":" (Ledger's pick)"}</div>
+      ${btn(sw==="app"?"Use app instead":"Use website instead",`autoSetMode('${sw}')`)}${a.mode?btn("Let Ledger pick","autoSetMode('auto')"):""}</div>`;
+    if(kind==="app") return box(pick+appBlockInner(t,it,a,li,btn));
+  }
+  if(!st) return box(pick+`<div style="font-size:13px;margin-bottom:6px">Turn on auto update from ${esc(site)}?</div>
     <div class="hint">Ledger opens the site, types your login and reads the balance. Your login is saved only on this phone, encrypted and locked with your fingerprint or screen lock. The first time, you tap the balance once so Ledger learns where it is.</div>
     <div style="display:flex;gap:8px;margin-top:8px">${btn("Turn on","autoTurnOn()","")}</div>`);
   const when=st.lastAt?agoText(st.lastAt):"not yet";
   const line=!st.login?`<span class="a">Login needs saving again. Tap Update now.</span>`:
     !st.trained?`<span class="a">Tap Update now and tap the balance once so Ledger learns it.</span>`:
     st.lastOk?`Last updated ${esc(when)}.`:`Last try ${esc(when)}${st.lastMsg?": "+esc(st.lastMsg):""}`;
-  return box(`<div style="font-size:13px">On for ${esc(site)}</div><div class="hint" style="margin-top:4px">${line}</div>
+  return box(pick+`<div style="font-size:13px">On for ${esc(site)}</div><div class="hint" style="margin-top:4px">${line}</div>
     <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">${btn("Update now","autoRunOne()","")}${btn("Re-teach balance","autoTeach()")}${typeof window.Android!=="undefined"&&typeof window.Android.bankSettingsItems==="function"?btn("Settings","autoSettings()"):""}${btn("Turn off","autoTurnOff()")}</div>`);
 }
 function autoTurnOn(){
@@ -4202,16 +4263,24 @@ function autoRunAll(){
 }
 function autoUBHTML(){
   if(!hasAuto()) return "";
-  const st=autoStatus(), on=autoOnList(st);
-  let off=0; Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{ if(autoEligible(k,x)&&!st[autoKey(k,x.id)]) off++; }));
-  if(on.length) return `<button class="btn" style="width:100%;margin:4px 0 8px" onclick="autoRunAll()">⚡ Auto update ${on.length} account${on.length>1?"s":""} from their sites</button>
-    ${off?`<div class="hint" style="margin-bottom:6px">${off} more with a site link can auto update. Open one and tap Turn on.</div>`:""}`;
-  return off?`<div class="hint" style="margin-bottom:8px">⚡ ${off} account${off>1?"s have":" has"} a site link. Open one and tap Turn on to have Ledger read its balance from the site.</div>`:"";
+  const st=autoStatus(), on=autoOnList(st), ast=appStatusAll(), apps=[];
+  let off=0; Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{
+    if(!autoEligible(k,x)) return;
+    const key=autoKey(k,x.id);
+    if(linkKind(k,x,ast)==="app"){ if(ast[key]&&ast[key].on) apps.push({key,name:x.name}); else off++; }
+    else if(!st[key]) off++;
+  }));
+  const appBtns=apps.length?`<div class="hint" style="margin-bottom:4px">From their apps, one at a time:</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px">${apps.map(a=>`<button class="btn ghost" style="width:auto;padding:6px 10px;font-size:12px" onclick="appRunKey('${a.key}')">📱 ${esc(a.name||"Account")}</button>`).join("")}</div>`:"";
+  if(!on.length&&apps.length) return appBtns+(off?`<div class="hint" style="margin-bottom:6px">${off} more with a link can auto update. Open one and tap Turn on.</div>`:"");
+  if(on.length) return appBtns+`<button class="btn" style="width:100%;margin:4px 0 8px" onclick="autoRunAll()">⚡ Auto update ${on.length} account${on.length>1?"s":""} from their sites</button>
+    ${off?`<div class="hint" style="margin-bottom:6px">${off} more with a link can auto update. Open one and tap Turn on.</div>`:""}`;
+  return off?`<div class="hint" style="margin-bottom:8px">⚡ ${off} account${off>1?"s have":" has"} a site or app link. Open one and tap Turn on to have Ledger read its balance for you.</div>`:"";
 }
-function autoChip(st,k,x){ return st[autoKey(k,x.id)]?'<span class="chip" title="Auto update on">⚡</span>':""; }
+function autoChip(st,k,x){ const a=hasAppRead()?appStatusAll()[autoKey(k,x.id)]:null; return st[autoKey(k,x.id)]||(a&&a.on)?'<span class="chip" title="Auto update on">⚡</span>':""; }
 // The auto update screen closed: apply the balances it read (one undo step for all of them)
 window.ledgerBankResult=function(o){
   try{
+    APP_ST=null;
     if(o&&o.mode==="settings") return;
     if(o&&o.mode==="forget"){ banner="Auto update off. The saved login and security answers are deleted from this phone."; render(); return; }
     const res=(o&&Array.isArray(o.results))?o.results:[], ch=[], bad=[];
@@ -4237,7 +4306,7 @@ window.ledgerBankResult=function(o){
       persist(); checkAlerts();
     }
     const parts=[];
-    if(ch.length) parts.push("Updated from the site: "+ch.map(c=>`${c.name} ${fmt(c.v)}`+(Math.abs(c.v-c.old)>0.004?"":" (no change)")).join(", "));
+    if(ch.length) parts.push((o&&o.mode==="app"?"Updated from the app: ":"Updated from the site: ")+ch.map(c=>`${c.name} ${fmt(c.v)}`+(Math.abs(c.v-c.old)>0.004?"":" (no change)")).join(", "));
     if(bad.length) parts.push((ch.length?"Not updated: ":"")+bad.join("; "));
     if(parts.length) banner=parts.join(". ");
     render();

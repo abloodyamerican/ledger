@@ -9,7 +9,10 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.app.AlertDialog;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -25,6 +28,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
@@ -62,6 +67,7 @@ import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -106,6 +112,8 @@ public class MainActivity extends Activity {
     private boolean bankBusy = false;        // the auto update screen is open
     private boolean pageReady = false;       // ledger.html has loaded (results wait for it)
     private String pendingBankResult;        // auto update result that came back before the page loaded
+    private String[] appAfterEnable;         // {key,url,name}: read this app once the balance reader is turned on
+    private long appAfterAt;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -200,6 +208,18 @@ public class MainActivity extends Activity {
         wv.evaluateJavascript("(window.ledgerBack&&window.ledgerBack())?1:0", res -> {
             if (!"1".equals(res)) moveTaskToBack(true); // nothing open: leave like Home
         });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        checkAppRead();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
     }
 
     @Override
@@ -344,6 +364,217 @@ public class MainActivity extends Activity {
                     .putExtra(BankSyncActivity.TEACH, teach);
             try { startActivityForResult(i, BANK_REQ); } catch (Exception e) { bankBusy = false; }
         });
+    }
+
+    // ---------- auto update from an app (AppReadService reads its screen) ----------
+    private static final class LinkTarget {
+        Intent intent;        // what tapping the link opens, null if Ledger won't open it
+        String pkg;           // the app it opens, null for a website
+        String label = "";
+        boolean web;          // http or https link
+        boolean installed;
+    }
+
+    private Set<String> browserPkgs() {
+        Set<String> s = new HashSet<>();
+        try {
+            Intent b = new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.invalid/")).addCategory(Intent.CATEGORY_BROWSABLE);
+            for (ResolveInfo r : getPackageManager().queryIntentActivities(b, PackageManager.MATCH_ALL))
+                if (r.activityInfo != null) s.add(r.activityInfo.packageName);
+        } catch (Exception ignored) {}
+        return s;
+    }
+
+    /** Works out whether a link opens an app or a website. forceApp: pick an app that
+     *  claims the link even when Android would open it in the browser. */
+    private LinkTarget linkTarget(String url, boolean forceApp) {
+        LinkTarget t = new LinkTarget();
+        if (url == null || url.trim().isEmpty()) return t;
+        url = url.trim();
+        try {
+            Uri u0 = Uri.parse(url);
+            String sch = u0.getScheme() == null ? "" : u0.getScheme().toLowerCase(Locale.US);
+            if (sch.isEmpty()) { url = "https://" + url; sch = "https"; }
+            switch (sch) {
+                case "javascript": case "file": case "content": case "data": case "about": case "blob":
+                case "mailto": case "tel": case "sms": case "smsto": case "market":
+                    return t;
+            }
+            t.web = sch.equals("http") || sch.equals("https");
+            Intent i;
+            if (sch.equals("intent")) {
+                i = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
+                i.setComponent(null);
+                i.setSelector(null);
+                i.setFlags(0);
+                i.setClipData(null);
+                i.replaceExtras((Bundle) null);
+                i.setAction(Intent.ACTION_VIEW);
+            } else {
+                i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            }
+            i.addCategory(Intent.CATEGORY_BROWSABLE);
+            PackageManager pm = getPackageManager();
+            Set<String> br = browserPkgs();
+            String me = getPackageName(), pkg = i.getPackage();
+            if (pkg == null) {
+                ResolveInfo d = pm.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
+                String dp = d == null || d.activityInfo == null ? null : d.activityInfo.packageName;
+                if (dp != null && !dp.equals("android") && !br.contains(dp) && !dp.equals(me)) pkg = dp;
+                else if (dp == null || dp.equals("android") || forceApp || !t.web) {
+                    List<String> apps = new ArrayList<>();
+                    for (ResolveInfo r : pm.queryIntentActivities(i, forceApp ? PackageManager.MATCH_ALL : PackageManager.MATCH_DEFAULT_ONLY)) {
+                        String rp = r.activityInfo == null ? null : r.activityInfo.packageName;
+                        if (rp != null && !br.contains(rp) && !rp.equals(me) && !rp.equals("android") && !apps.contains(rp)) apps.add(rp);
+                    }
+                    if (apps.size() == 1 || (forceApp && !apps.isEmpty())) pkg = apps.get(0);
+                }
+            }
+            if (pkg != null && (br.contains(pkg) || pkg.equals(me))) pkg = null;
+            if (pkg != null) {
+                try {
+                    ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                    t.installed = true;
+                    t.label = String.valueOf(pm.getApplicationLabel(ai));
+                } catch (Exception e) { t.installed = false; }
+            }
+            t.pkg = pkg;
+            t.intent = i;
+        } catch (Exception ignored) { t.intent = null; t.pkg = null; }
+        return t;
+    }
+
+    private void appStart(String key, String url, String name) {
+        LinkTarget t = linkTarget(url, true);
+        String nm = name == null || name.isEmpty() ? "this account" : name;
+        if (t.intent == null || t.pkg == null) {
+            appDeliver(appFail(key, t.web ? "This link opens a website, and no installed app claims it. Switch it to Website."
+                    : "No app on this phone opens this link."));
+            return;
+        }
+        if (!t.installed) { appDeliver(appFail(key, "The app for this link isn't installed.")); return; }
+        if (!AppReadService.enabled(this)) {
+            appAfterEnable = new String[]{key, url, name == null ? "" : name};
+            appAfterAt = SystemClock.elapsedRealtime();
+            appExplain(t.label);
+            return;
+        }
+        JSONObject a = AppReadService.load(this).optJSONObject(key);
+        AppReadService.Pending p = new AppReadService.Pending();
+        p.key = key;
+        p.name = nm;
+        p.pkg = t.pkg;
+        p.appLabel = t.label.isEmpty() ? "the app" : t.label;
+        if (a != null) {
+            p.pickId = a.optString("pickId", "");
+            p.pickLabel = a.optString("pickLabel", "");
+            p.pickRank = a.optInt("pickRank", -1);
+        }
+        p.at = SystemClock.elapsedRealtime();
+        AppReadService.start(p);
+        Intent i = new Intent(t.intent).setPackage(t.pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try { startActivity(i); return; } catch (Exception ignored) {}
+        Intent l = getPackageManager().getLaunchIntentForPackage(t.pkg);
+        if (l != null) {
+            try { startActivity(l.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return; } catch (Exception ignored) {}
+        }
+        AppReadService.cancel();
+        appDeliver(appFail(key, "Couldn't open " + p.appLabel + "."));
+    }
+
+    private void appExplain(String label) {
+        String app = label == null || label.isEmpty() ? "the app" : label;
+        new AlertDialog.Builder(this)
+                .setTitle("Let Ledger read " + app)
+                .setMessage("To read a balance from an app, turn on Ledger balance reader in Android's Accessibility settings. You do this once.\n\n"
+                        + "Android will warn that it can see your screen. Ledger only looks at the one app it just opened from an account's link, only until it finds the balance, and keeps only the amount. Nothing is sent anywhere.\n\n"
+                        + "1. Tap Open settings.\n"
+                        + "2. Tap Installed apps (or Downloaded apps), then Ledger balance reader, and turn it on.\n"
+                        + "3. If it's greyed out or says restricted: come back, tap App info, tap \u22EE at the top right, then Allow restricted settings. Then do step 2 again.\n\n"
+                        + "When it's on, come back to Ledger and the update starts.")
+                .setPositiveButton("Open settings", (d, w) -> {
+                    try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); } catch (Exception ignored) {}
+                })
+                .setNeutralButton("App info", (d, w) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+                    } catch (Exception ignored) {}
+                })
+                .setNegativeButton("Cancel", (d, w) -> appAfterEnable = null)
+                .setOnCancelListener(d -> appAfterEnable = null)
+                .show();
+    }
+
+    /** Ledger is in front again: hand over what the reader found, or notice it came back early. */
+    private void checkAppRead() {
+        AppReadService.Result r = AppReadService.take();
+        if (r == null) {
+            AppReadService.Pending p = AppReadService.pendingNow();
+            if (p != null) {
+                if (SystemClock.elapsedRealtime() - p.at < 3000) return;
+                AppReadService.cancel();
+                appDeliver(appFail(p.key, "You came back to Ledger before the balance was read."));
+                return;
+            }
+            String[] after = appAfterEnable;
+            if (after != null && AppReadService.enabled(this)) {
+                appAfterEnable = null;
+                if (SystemClock.elapsedRealtime() - appAfterAt < 10 * 60 * 1000) appStart(after[0], after[1], after[2]);
+            }
+            return;
+        }
+        if (r.confirm) { appAskPick(r); return; }
+        appDeliver(r);
+    }
+
+    /** First read of an app (or its saved spot changed): you pick which amount is the balance. */
+    private void appAskPick(final AppReadService.Result r) {
+        final List<AppReadService.Cand> c = r.cands;
+        String[] rows = new String[c.size() + 1];
+        for (int i = 0; i < c.size(); i++)
+            rows[i] = c.get(i).amount + (c.get(i).label.isEmpty() ? "" : "   " + c.get(i).label);
+        rows[c.size()] = "None of these";
+        final boolean[] done = {false};
+        new AlertDialog.Builder(this)
+                .setTitle("Which is the balance for " + r.name + "?")
+                .setItems(rows, (d, w) -> {
+                    done[0] = true;
+                    if (w >= c.size()) {
+                        appDeliver(appFail(r.key, "Not saved. Open " + r.appLabel + " to where the balance shows, then tap Update now."));
+                        return;
+                    }
+                    final AppReadService.Cand pick = c.get(w);
+                    AppReadService.edit(this, r.key, a -> a.put("pickId", pick.id).put("pickLabel", pick.label).put("pickRank", pick.rank));
+                    r.ok = true;
+                    r.confirm = false;
+                    r.amount = AppReadService.plain(pick.value);
+                    appDeliver(r);
+                })
+                .setOnDismissListener(d -> {
+                    if (!done[0]) appDeliver(appFail(r.key, "Not saved: no amount was picked."));
+                })
+                .show();
+    }
+
+    private static AppReadService.Result appFail(String key, String msg) {
+        AppReadService.Result r = new AppReadService.Result();
+        r.key = key;
+        r.msg = msg;
+        return r;
+    }
+
+    private void appDeliver(final AppReadService.Result r) {
+        AppReadService.edit(this, r.key, a -> {
+            a.put("lastAt", System.currentTimeMillis()).put("lastOk", r.ok).put("lastMsg", r.ok ? "" : r.msg);
+            if (r.ok) a.put("on", true);
+        });
+        String json;
+        try {
+            JSONObject o = new JSONObject().put("key", r.key).put("ok", r.ok);
+            if (r.ok) o.put("amount", r.amount); else o.put("msg", r.msg);
+            json = new JSONObject().put("mode", "app").put("results", new JSONArray().put(o)).toString();
+        } catch (Exception e) { return; }
+        if (pageReady) bankReply(json); else pendingBankResult = json;
     }
 
     // ---------- helpers ----------
@@ -943,7 +1174,13 @@ public class MainActivity extends Activity {
             try {
                 Uri u = Uri.parse(url);
                 String sch = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
-                if (!(sch.equals("https") || sch.equals("http") || sch.equals("mailto") || sch.equals("tel"))) return;
+                if (!(sch.equals("https") || sch.equals("http") || sch.equals("mailto") || sch.equals("tel"))) {
+                    // an app-only link (not https): open it only in the installed app that claims it
+                    LinkTarget t = linkTarget(url, false);
+                    if (t.intent == null || t.pkg == null || !t.installed) return;
+                    startActivity(new Intent(t.intent).setPackage(t.pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    return;
+                }
                 Intent i = new Intent(Intent.ACTION_VIEW, u);
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(i);
@@ -1216,6 +1453,73 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void bankForget(final String key) {
             bankOpen("forget", bankItems(key, "", ""), false);
+        }
+
+        /** {"kind":"app"|"site"|"none","label":"App name","installed":true} for an account's link. */
+        @JavascriptInterface
+        public String appLinkInfo(String url) {
+            LinkTarget t = linkTarget(url, false);
+            try {
+                String kind = t.intent == null ? "none" : (t.pkg != null || !t.web) ? "app" : "site";
+                return new JSONObject().put("kind", kind).put("label", t.label).put("installed", t.installed).toString();
+            } catch (Exception e) { return "{}"; }
+        }
+
+        /** {"cash:123":{mode,on,picked,lastAt,lastOk,lastMsg},"_enabled":true} — no amounts. */
+        @JavascriptInterface
+        public String appStatus() {
+            try {
+                JSONObject all = AppReadService.load(MainActivity.this), out = new JSONObject();
+                java.util.Iterator<String> it = all.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    JSONObject a = all.optJSONObject(k);
+                    if (a == null) continue;
+                    out.put(k, new JSONObject().put("mode", a.optString("mode", "")).put("on", a.optBoolean("on", false))
+                            .put("picked", a.has("pickRank")).put("lastAt", a.optLong("lastAt", 0))
+                            .put("lastOk", a.optBoolean("lastOk", false)).put("lastMsg", a.optString("lastMsg", "")));
+                }
+                out.put("_enabled", AppReadService.enabled(MainActivity.this));
+                return out.toString();
+            } catch (Exception e) { return "{}"; }
+        }
+
+        /** App or Website for one account: "app", "site", or "auto" to let Ledger pick. */
+        @JavascriptInterface
+        public void appSetMode(final String key, final String mode) {
+            AppReadService.edit(MainActivity.this, key, a -> {
+                if ("app".equals(mode) || "site".equals(mode)) a.put("mode", mode); else a.remove("mode");
+            });
+        }
+
+        @JavascriptInterface
+        public void appTurnOn(final String key, final String url, final String name) {
+            AppReadService.edit(MainActivity.this, key, a -> a.put("on", true));
+            runOnUiThread(() -> appStart(key, url, name));
+        }
+
+        @JavascriptInterface
+        public void appRun(final String key, final String url, final String name) {
+            runOnUiThread(() -> appStart(key, url, name));
+        }
+
+        /** Forget which amount is the balance, then read the app again and pick it. */
+        @JavascriptInterface
+        public void appTeach(final String key, final String url, final String name) {
+            AppReadService.edit(MainActivity.this, key, a -> { a.remove("pickId"); a.remove("pickLabel"); a.remove("pickRank"); });
+            runOnUiThread(() -> appStart(key, url, name));
+        }
+
+        @JavascriptInterface
+        public void appTurnOff(final String key) {
+            AppReadService.edit(MainActivity.this, key, a -> {
+                String m = a.optString("mode", "");
+                java.util.Iterator<String> it = a.keys();
+                List<String> ks = new ArrayList<>();
+                while (it.hasNext()) ks.add(it.next());
+                for (String k : ks) a.remove(k);
+                if (!m.isEmpty()) a.put("mode", m);
+            });
         }
 
         /** Sends the budget summary to the chosen AI. Answers via window.ledgerAIResult(ok, text). */

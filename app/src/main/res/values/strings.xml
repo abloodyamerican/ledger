@@ -1,3 +1,6 @@
 <resources>
     <string name="app_name">ledger</string>
+    <string name="app_read_label">Ledger balance reader</string>
+    <string name="app_read_summary">Reads an account balance from an app that Ledger opens for you</string>
+    <string name="app_read_desc">When you tap Update now on an account whose link opens an app, Ledger opens that app, reads the balance off its screen and comes back. It looks only at that one app, only until it finds the balance, and keeps only the amount. Nothing is sent anywhere.</string>
 </resources>

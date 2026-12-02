@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Auto update from an app. Starts limited to Ledger's own package; while Ledger reads a
+     balance it is set to the one app it just opened, then back (see AppReadService). -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/app_read_desc"
+    android:summary="@string/app_read_summary"
+    android:packageNames="com.max.ledger"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
+    android:notificationTimeout="300"
+    android:canRetrieveWindowContent="true" />

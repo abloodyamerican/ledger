@@ -10,6 +10,9 @@
     <!-- auto update, Hands-free passcodes only: asked for only when you pick that setting;
          Ledger then reads texts from the bank's number and ignores every other text -->
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <!-- auto update from an app: tells whether an account's link opens an app or a website,
+         including app-only links (not https), so Ledger can open that app and read it -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
     <!-- lets the app find a camera app for "Take a photo" on Android 11+ -->
     <queries>
@@ -48,6 +51,19 @@
             android:process=":bank"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density" />
+
+        <!-- Auto update from an app: off until you turn it on in Android's Accessibility
+             settings. Reads only the app Ledger just opened for an update (AppReadService). -->
+        <service android:name=".AppReadService"
+            android:label="@string/app_read_label"
+            android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/app_read_service" />
+        </service>
 
         <receiver android:name=".AlarmReceiver" android:exported="false" />
 
