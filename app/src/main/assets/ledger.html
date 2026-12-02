@@ -2042,6 +2042,7 @@ function renderSheet(){
           <option value="prescription" ${F.hcat==="prescription"?"selected":""}>Prescription</option>
         </select></label>`;
       body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="site or app link"`);
+      body+=autoBlockHTML();
       if((F.debt||0)>0) body+=`<label class="fld" style="flex-direction:row;align-items:center;gap:8px;min-width:100%"><input type="checkbox" ${F.janStart?"checked":""} onchange="fSet('janStart',this.checked)" style="width:auto"><span style="text-transform:none">This debt existed since January 1 (for the yearly spending estimate)</span></label>`;
     }
     if(t==="annual"){
@@ -2055,6 +2056,7 @@ function renderSheet(){
       body+=fld("Goal","f_goal","number",F.goal,`oninput="fSetNum('goal',this.value)"`);
       body+=fld("APY %","f_apy","number",F.apy,`oninput="fSetNum('apy',this.value)"`);
       body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="site or app link"`);
+      body+=autoBlockHTML();
     }
     if(t==="cash"){
       body+=fld("Balance","f_amt","number",F.amt,`oninput="fSetNum('amt',this.value)"`);
@@ -2069,6 +2071,7 @@ function renderSheet(){
           </select></label>
       </div>`;
       body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="secu.org or app link"`);
+      body+=autoBlockHTML();
       body+=fld("Minimum to keep open ($)","f_minKeep","number",F.minKeep||0,`oninput="fSetNum('minKeep',this.value)"`);
       body+=`<label style="display:flex;align-items:center;gap:8px;width:100%;cursor:pointer;margin-top:4px">
         <input type="checkbox" ${F.savings?"checked":""} onchange="fSetBool('savings',this.checked)" style="width:18px;height:18px;accent-color:var(--purple)">
@@ -2080,6 +2083,7 @@ function renderSheet(){
       body+=fld("APR %","f_apr","number",F.apr,`oninput="fSetNum('apr',this.value)"`);
       body+=fld("Last 4 of card #","f_last4","text",F.last4||"",`oninput="fSet('last4',this.value)" maxlength="4" placeholder="1234"`);
       body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="robinhood.com or app link"`);
+      body+=autoBlockHTML();
       body+=fld("Note","f_note","text",F.note,`oninput="fSet('note',this.value)"`);
     }
     if(t==="misc"||t==="transport"){
@@ -4121,6 +4125,110 @@ function openDanger(){
       </div>
     </div>`;
 }
+// ---------- Auto update balances ----------
+// Ledger signs in to an account's site on a separate screen and reads the balance there.
+// Logins are typed and kept on the phone (encrypted, fingerprint-locked); this page never
+// sees them and nothing about them goes into S, backups or the budget snapshot.
+const AUTO_KINDS={cash:1,credit:1,invest:1,monthly:1};
+function hasAuto(){ return !!(typeof window!=="undefined"&&window.Android&&typeof window.Android.bankStatus==="function"); }
+function autoStatus(){ if(!hasAuto()) return {}; try{ const o=JSON.parse(window.Android.bankStatus()||"{}"); return isObj(o)?o:{}; }catch(e){ return {}; } }
+function autoKey(k,id){ return k+":"+id; }
+function autoSite(u){ return String(u||"").replace(/^[a-z]+:\/\//i,"").replace(/^www\./i,"").split(/[\/?#]/)[0].toLowerCase(); }
+function autoEligible(k,x){ return !!(AUTO_KINDS[k]&&x&&x.url&&(k!=="monthly"||(x.debt||0)>0)); }
+function autoItem(k,x){ return {key:autoKey(k,x.id),url:x.url||"",name:x.name||""}; }
+function autoOnList(st){
+  st=st||autoStatus(); const out=[];
+  Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{ if(st[autoKey(k,x.id)]&&autoEligible(k,x)) out.push(autoItem(k,x)); }));
+  return out;
+}
+function autoBlockHTML(){
+  const t=editing&&editing.tab, it=editing&&editing.item;
+  if(!hasAuto()||!it||!AUTO_KINDS[t]) return "";
+  if(t==="monthly"&&!((it.debt||0)>0)) return "";
+  const box=inner=>`<div id="autoBox" style="width:100%;padding:10px;background:var(--panel2);border:1px solid var(--line);border-radius:10px">
+    <div style="font-size:10px;text-transform:uppercase;letter-spacing:1px;color:var(--green);margin-bottom:6px">⚡ Auto update balance</div>${inner}</div>`;
+  if(!it.url) return box(`<div class="hint">Add the site link above and Save, then Ledger can sign in there and read the balance for you.</div>`);
+  const st=autoStatus()[autoKey(t,it.id)], site=autoSite(it.url);
+  const btn=(label,fn,cls)=>`<button class="btn ${cls||"ghost"}" style="width:auto;padding:6px 12px;font-size:12px" onclick="${fn}">${label}</button>`;
+  if(!st) return box(`<div style="font-size:13px;margin-bottom:6px">Turn on auto update from ${esc(site)}?</div>
+    <div class="hint">Ledger opens the site, types your login and reads the balance. Your login is saved only on this phone, encrypted and locked with your fingerprint or screen lock. The first time, you tap the balance once so Ledger learns where it is.</div>
+    <div style="display:flex;gap:8px;margin-top:8px">${btn("Turn on","autoTurnOn()","")}</div>`);
+  const when=st.lastAt?agoText(st.lastAt):"not yet";
+  const line=!st.login?`<span class="a">Login needs saving again. Tap Update now.</span>`:
+    !st.trained?`<span class="a">Tap Update now and tap the balance once so Ledger learns it.</span>`:
+    st.lastOk?`Last updated ${esc(when)}.`:`Last try ${esc(when)}${st.lastMsg?": "+esc(st.lastMsg):""}`;
+  return box(`<div style="font-size:13px">On for ${esc(site)}</div><div class="hint" style="margin-top:4px">${line}</div>
+    <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">${btn("Update now","autoRunOne()","")}${btn("Re-teach balance","autoTeach()")}${btn("Turn off","autoTurnOff()")}</div>`);
+}
+function autoTurnOn(){
+  const t=editing.tab, it=editing.item; if(!it||!it.url) return;
+  closeSheet();
+  window.Android.bankSetup(autoKey(t,it.id),it.url,it.name||"");
+}
+function autoRunOne(){
+  const t=editing.tab, it=editing.item; if(!it) return;
+  closeSheet();
+  window.Android.bankRun(JSON.stringify([autoItem(t,it)]));
+}
+function autoTeach(){
+  const t=editing.tab, it=editing.item; if(!it) return;
+  closeSheet();
+  window.Android.bankTeach(autoKey(t,it.id),it.url||"",it.name||"");
+}
+function autoTurnOff(){
+  const t=editing.tab, it=editing.item; if(!it) return;
+  if(!confirm(`Turn off auto update for ${it.name||"this account"} and delete its saved login from this phone?`)) return;
+  closeSheet();
+  window.Android.bankForget(autoKey(t,it.id));
+}
+function autoRunAll(){
+  const list=autoOnList(); if(!list.length) return;
+  closeSheet();
+  window.Android.bankRun(JSON.stringify(list));
+}
+function autoUBHTML(){
+  if(!hasAuto()) return "";
+  const st=autoStatus(), on=autoOnList(st);
+  let off=0; Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{ if(autoEligible(k,x)&&!st[autoKey(k,x.id)]) off++; }));
+  if(on.length) return `<button class="btn" style="width:100%;margin:4px 0 8px" onclick="autoRunAll()">⚡ Auto update ${on.length} account${on.length>1?"s":""} from their sites</button>
+    ${off?`<div class="hint" style="margin-bottom:6px">${off} more with a site link can auto update. Open one and tap Turn on.</div>`:""}`;
+  return off?`<div class="hint" style="margin-bottom:8px">⚡ ${off} account${off>1?"s have":" has"} a site link. Open one and tap Turn on to have Ledger read its balance from the site.</div>`:"";
+}
+function autoChip(st,k,x){ return st[autoKey(k,x.id)]?'<span class="chip" title="Auto update on">⚡</span>':""; }
+// The auto update screen closed: apply the balances it read (one undo step for all of them)
+window.ledgerBankResult=function(o){
+  try{
+    if(o&&o.mode==="forget"){ banner="Auto update off. The saved login is deleted from this phone."; render(); return; }
+    const res=(o&&Array.isArray(o.results))?o.results:[], ch=[], bad=[];
+    res.forEach(r=>{
+      const key=String(r&&r.key||""), i=key.indexOf(":"); if(i<0) return;
+      const k=key.slice(0,i), id=Number(key.slice(i+1)), f=VALUE_FIELD[k], x=(S[k]||[]).find(y=>y.id===id);
+      if(!x||!f) return;
+      if(r.ok){
+        const v=Math.round(Number(r.amount)*100)/100; if(!isFinite(v)) return;
+        const old=Math.round(Number(x[f]||0)*100)/100;
+        ch.push({k,id,f,v,old,name:x.name,link:x.link});
+      } else if(r.msg&&r.msg!=="Stopped") bad.push(`${x.name}: ${r.msg}`);
+    });
+    const moved=ch.filter(c=>Math.abs(c.v-c.old)>0.004);
+    if(moved.length){
+      checkpoint();
+      moved.forEach(c=>{
+        S[c.k]=S[c.k].map(y=>y.id===c.id?{...y,[c.f]:c.v}:y);
+        if(c.link) propagateLink(c.link,c.v);
+        addLog({name:c.name,action:"auto updated",delta:Math.round((c.v-c.old)*100)/100,cat:c.k});
+      });
+      persist(); checkAlerts();
+    }
+    const parts=[];
+    if(ch.length) parts.push("Updated from the site: "+ch.map(c=>`${c.name} ${fmt(c.v)}`+(Math.abs(c.v-c.old)>0.004?"":" (no change)")).join(", "));
+    if(bad.length) parts.push("Not updated: "+bad.join("; "));
+    if(parts.length) banner=parts.join(". ");
+    render();
+    if(moved.length) undoToast(`Updated ${moved.length} balance${moved.length>1?"s":""}`);
+  }catch(e){}
+};
+
 // ---------- Update balances: every account on one list ----------
 const UB_GROUPS=[["cash","Bank accounts","amt"],["credit","Credit cards · owed","debt"],["monthly","Loans · owed","debt"],["invest","Investments","amt"]];
 function ubItems(k){ return k==="monthly"?S.monthly.filter(b=>(b.debt||0)>0):(S[k]||[]); }
@@ -4137,6 +4245,7 @@ function openUpdateBalances(){
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="sheet centered">
         <h3>Update balances</h3>
+        ${autoUBHTML()}
         <div class="hint" style="margin-bottom:6px">Type what each account shows now. Only the ones you change are saved.</div>
         ${secs||'<div class="empty">No accounts yet.</div>'}
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
@@ -5178,10 +5287,11 @@ function investTab(c){
 }
 
 function accountsTab(c){
+  const ast=autoStatus();
   const cashRow=a=>`
     <div class="row-item" style="justify-content:space-between" onclick="openEdit('cash',${a.id})">
       <div>
-        <div class="name">${esc(a.name)}${a.last4?` <span class="mono d" style="font-size:11px">${a.l4type==="card"?"Card":"Acct"} ••${esc(a.last4)}</span>`:""}${a.link?'<span class="lnk">⟲</span>':""}</div>
+        <div class="name">${esc(a.name)}${a.last4?` <span class="mono d" style="font-size:11px">${a.l4type==="card"?"Card":"Acct"} ••${esc(a.last4)}</span>`:""}${a.link?'<span class="lnk">⟲</span>':""}${autoChip(ast,"cash",a)}</div>
         ${(a.tag||a.apy>0)?`<div style="font-size:11px" class="b">${esc(a.tag||"")}${(a.tag&&a.apy>0)?" · ":""}${a.apy>0?`<span class="g">${a.apy}% APY</span>`:""}</div>`:""}
       </div>
       <div style="display:flex;align-items:center;gap:10px">
@@ -5198,7 +5308,7 @@ function accountsTab(c){
     const util=x.limit?(x.debt/x.limit)*100:0;
     return `<div class="card" style="padding:12px;margin-bottom:8px;cursor:pointer" onclick="openEdit('credit',${x.id})">
       <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
-        <div class="name">${esc(x.name)}${x.last4?` <span class="mono d" style="font-size:11px">••${esc(x.last4)}</span>`:""}${x.link?'<span class="lnk">⟲</span>':""}<span class="mono ${x.apr>20?"r":"d"}" style="font-size:11px;margin-left:6px">${x.apr}% APR</span></div>
+        <div class="name">${esc(x.name)}${x.last4?` <span class="mono d" style="font-size:11px">••${esc(x.last4)}</span>`:""}${x.link?'<span class="lnk">⟲</span>':""}${autoChip(ast,"credit",x)}<span class="mono ${x.apr>20?"r":"d"}" style="font-size:11px;margin-left:6px">${x.apr}% APR</span></div>
         <div style="display:flex;align-items:center;gap:8px">${x.url?`<button class="btn ghost" style="padding:4px 8px;font-size:12px" onclick="openExt('${esc(x.url)}',event)">↗</button>`:""}<div class="mono" style="font-size:13px"><span class="${x.debt>0?"r":"g"}" style="font-weight:600">${fmt(x.debt)}</span><span class="d"> / ${fmtShort(x.limit)}</span></div></div>
       </div>
       ${bar(util,util>60?"var(--red)":util>30?"var(--amber)":"var(--green)")}

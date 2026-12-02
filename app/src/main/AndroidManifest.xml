@@ -3,7 +3,7 @@
 
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- only used when you ask Claude or Hermes on the Analyze screen -->
+    <!-- used when you ask Claude or Hermes on the Analyze screen, and by Auto update balances -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- lets the app find a camera app for "Take a photo" on Android 11+ -->
@@ -33,6 +33,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Auto update balances: opens an account's site, signs in with the saved login and reads
+             the balance. Its own process so bank cookies stay in their own WebView folder. -->
+        <activity android:name=".BankSyncActivity"
+            android:exported="false"
+            android:process=":bank"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density" />
 
         <receiver android:name=".AlarmReceiver" android:exported="false" />
 

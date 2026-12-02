@@ -2,7 +2,10 @@
 <!-- Android 11 and older. Everything is backed up except the encrypted Claude API key,
      which only works on this phone anyway, and receipt photos (Google's backup is capped at
      25 MB; photos over that would stop the budget itself from backing up). -->
+<!-- Auto update balances: saved bank logins live in the no-backup folder (never backed up), and
+     the bank screen's cookies (app_webview_bank) are excluded here. -->
 <full-backup-content>
+    <exclude domain="root" path="app_webview_bank/"/>
     <exclude domain="sharedpref" path="ledger_ai.xml"/>
     <exclude domain="file" path="receipts/"/>
 </full-backup-content>

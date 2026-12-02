@@ -2,12 +2,16 @@
 <!-- Android 12 and newer. Everything is backed up and moved to a new phone except the
      encrypted Claude API key, which only works on this phone anyway. Receipt photos move to a
      new phone but stay out of the cloud backup (25 MB cap). -->
+<!-- Auto update balances: saved bank logins live in the no-backup folder (never copied), and the
+     bank screen's cookies (app_webview_bank) never leave the phone either. -->
 <data-extraction-rules>
     <cloud-backup>
+        <exclude domain="root" path="app_webview_bank/"/>
         <exclude domain="sharedpref" path="ledger_ai.xml"/>
         <exclude domain="file" path="receipts/"/>
     </cloud-backup>
     <device-transfer>
+        <exclude domain="root" path="app_webview_bank/"/>
         <exclude domain="sharedpref" path="ledger_ai.xml"/>
     </device-transfer>
 </data-extraction-rules>

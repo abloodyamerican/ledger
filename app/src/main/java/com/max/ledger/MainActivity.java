@@ -79,6 +79,7 @@ public class MainActivity extends Activity {
     private static final int SNAP_JSON_REQ = 47;   // budget snapshot: where the JSON file goes
     private static final int SCAN_DOC_REQ = 48;    // scan: ML Kit document scanner (auto-crop)
     private static final int RECEIPT_ZIP_REQ = 49; // receipts: where the "with photos" zip goes
+    private static final int BANK_REQ = 50;        // auto update balances screen
 
     /** Receipt photos live in the app's private folder (files/receipts), never in the page's storage. */
     static final String RECEIPT_DIR = "receipts";
@@ -102,6 +103,9 @@ public class MainActivity extends Activity {
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final ExecutorService aiExec = Executors.newSingleThreadExecutor(); // Claude calls, so a slow answer never holds up backups or scans
     private volatile boolean aiBusy = false;
+    private boolean bankBusy = false;        // the auto update screen is open
+    private boolean pageReady = false;       // ledger.html has loaded (results wait for it)
+    private String pendingBankResult;        // auto update result that came back before the page loaded
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -125,7 +129,13 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setAllowFileAccess(false); // the app page is an asset; it never needs other files
-        wv.setWebViewClient(new WebViewClient());
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                pageReady = true;
+                if (pendingBankResult != null) { bankReply(pendingBankResult); pendingBankResult = null; }
+            }
+        });
 
         // Alerts/confirms + the file picker for <input type=file> (photo, restore from file).
         wv.setWebChromeClient(new WebChromeClient() {
@@ -299,6 +309,11 @@ public class MainActivity extends Activity {
             if (uris.isEmpty()) { scanReply("{\"cancel\":true}"); return; }
             final boolean keep = scanKeep;
             io.execute(() -> runScan(uris, false, temp, keep));
+        } else if (req == BANK_REQ) {
+            bankBusy = false;
+            String r = data == null ? null : data.getStringExtra(BankSyncActivity.RESULT);
+            if (r == null) r = "{\"results\":[]}";
+            if (pageReady) bankReply(r); else pendingBankResult = r;
         } else if (req == RECEIPT_ZIP_REQ) {
             final String json = pendingZipJson;
             pendingZipJson = null;
@@ -311,9 +326,34 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------- auto update balances ----------
+    private static String bankItems(String key, String url, String name) {
+        try {
+            return new JSONArray().put(new JSONObject().put("key", key).put("url", url == null ? "" : url)
+                    .put("name", name == null ? "" : name)).toString();
+        } catch (Exception e) { return "[]"; }
+    }
+
+    private void bankOpen(final String mode, final String items, final boolean teach) {
+        runOnUiThread(() -> {
+            if (bankBusy) return;
+            bankBusy = true;
+            Intent i = new Intent(this, BankSyncActivity.class)
+                    .putExtra(BankSyncActivity.MODE, mode)
+                    .putExtra(BankSyncActivity.ITEMS, items == null ? "[]" : items)
+                    .putExtra(BankSyncActivity.TEACH, teach);
+            try { startActivityForResult(i, BANK_REQ); } catch (Exception e) { bankBusy = false; }
+        });
+    }
+
     // ---------- helpers ----------
     private void aiReply(boolean ok, String text) {
         js("window.ledgerAIResult&&window.ledgerAIResult(" + ok + "," + JSONObject.quote(text) + ")");
+    }
+
+    private void bankReply(String json) {
+        String safe = json.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+        js("window.ledgerBankResult&&window.ledgerBankResult(" + safe + ")");
     }
 
     private void js(final String code) {
@@ -1126,6 +1166,40 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void aiClearHermes() {
             new AiKeyStore(MainActivity.this).clearHermes();
+        }
+
+        // ---------- Auto update balances ----------
+        // Logins are typed into a box on the auto update screen, never into this page, and are
+        // never handed back to it. The page only learns which accounts have it on.
+
+        /** {"cash:123":{site,login,trained,lastAt,lastOk,lastMsg}} — no user names or passwords. */
+        @JavascriptInterface
+        public String bankStatus() {
+            return new BankStore(MainActivity.this).status();
+        }
+
+        /** Turns auto update on: asks for the login, then opens the site to learn the balance. */
+        @JavascriptInterface
+        public void bankSetup(final String key, final String url, final String name) {
+            bankOpen("setup", bankItems(key, url, name), true);
+        }
+
+        /** Updates every account in the list: [{key,url,name}]. */
+        @JavascriptInterface
+        public void bankRun(final String itemsJson) {
+            bankOpen("run", itemsJson, false);
+        }
+
+        /** Opens one account's site to tap its balance again. */
+        @JavascriptInterface
+        public void bankTeach(final String key, final String url, final String name) {
+            bankOpen("run", bankItems(key, url, name), true);
+        }
+
+        /** Turns auto update off and deletes the saved login (and that site's cookies). */
+        @JavascriptInterface
+        public void bankForget(final String key) {
+            bankOpen("forget", bankItems(key, "", ""), false);
         }
 
         /** Sends the budget summary to the chosen AI. Answers via window.ledgerAIResult(ok, text). */

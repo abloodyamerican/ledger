@@ -1,0 +1,16 @@
+<!doctype html><html><head><title>Example Credit Union - Sign in</title></head><body>
+<!-- Fake bank for testing Ledger's auto update. Not a real institution. -->
+<header><a href="#">Help</a> <input type="search" name="q" placeholder="Search"></header>
+<main>
+  <form id="step1" onsubmit="event.preventDefault();window.__step='user:'+document.getElementById('olbId').value;document.getElementById('step1').style.display='none';document.getElementById('step2').style.display='block'">
+    <label for="olbId">Online ID</label><input id="olbId" name="onlineId" type="text">
+    <label><input type="checkbox" name="remember"> Remember me</label>
+    <a href="#">Forgot ID?</a>
+    <button type="button">Enroll</button>
+    <button type="submit" class="btn primary">Continue</button>
+  </form>
+  <form id="step2" style="display:none" onsubmit="event.preventDefault();window.__step='pass:'+document.getElementById('pw').value">
+    <label for="pw">Passcode</label><input id="pw" name="passcode" type="password">
+    <button class="btn" type="submit">Sign In</button>
+  </form>
+</main></body></html>
