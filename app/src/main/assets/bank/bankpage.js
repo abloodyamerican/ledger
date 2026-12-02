@@ -440,7 +440,9 @@
     });
   }
   function nearest(ev) {
-    var list = amounts(), t = ev.target, x = ev.clientX, y = ev.clientY;
+    var list = amounts(), t = ev.target, pt = tapPoint(ev), x = pt.x, y = pt.y;
+    // a touch ends where the finger lifts, which can be off the element it started on
+    if (pt.touch && document.elementFromPoint) { var under = document.elementFromPoint(x, y); if (under) t = under; }
     for (var i = 0; i < list.length; i++) if (list[i].el === t || contains(list[i].el, t)) return { c: list[i], list: list };
     // tapped a label or the box around an amount: take the one amount that shares its box
     for (var up = 0, box = t; box && box.nodeType === 1 && up < 3; up++, box = parentOf(box)) {
@@ -457,12 +459,25 @@
     });
     return bd <= 60 ? { c: best, list: list } : null;
   }
+  function tapPoint(ev) {
+    var tt = ev.changedTouches && ev.changedTouches[0];
+    if (tt) return { x: tt.clientX, y: tt.clientY, touch: true };
+    return { x: ev.clientX, y: ev.clientY, touch: false };
+  }
+  // The page's own buttons and links must not fire while teaching, so every press is swallowed.
+  // Swallowing touchstart/pointerdown also stops the phone from ever making a "click",
+  // so the pick is taken when the finger lifts (touchend/pointerup/mouseup), with click as a backup.
+  var ENDS = { click: 1, touchend: 1, pointerup: 1, mouseup: 1 };
+  var lastPick = 0;
   function onTap(ev) {
     if (!teach.on) return;
     ev.preventDefault();
     ev.stopPropagation();
     if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
-    if (ev.type !== "click") return;
+    if (!ENDS[ev.type]) return;
+    var now = Date.now();
+    if (now - lastPick < 700) return; // one tap fires several of these
+    lastPick = now;
     var hit = nearest(ev);
     if (!hit) { teach.picked = { miss: true }; return; }
     teach.picked = { v: hit.c.v, text: hit.c.text, anchor: describe(hit.c, hit.list) };
@@ -563,7 +578,7 @@
       return JSON.stringify({ filled: true, submitted: submit(sq.field) });
     },
     teach: function (on) {
-      teach.on = !!on; teach.picked = null;
+      teach.on = !!on; teach.picked = null; lastPick = 0;
       if (teach.on) markAll(); else unmark();
       return JSON.stringify({ on: teach.on, count: amounts().length });
     },

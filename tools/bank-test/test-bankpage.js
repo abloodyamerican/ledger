@@ -80,6 +80,27 @@ let n = 0; const ok = m => { n++; console.log("ok -", m); };
   assert.strictEqual(w.document.querySelector(".amount").style.outline, "", "outlines removed after teaching");
   ok("tap to teach picks the tapped amount (even a tap on its label)");
 
+  // a finger tap on a phone: touchstart is swallowed, so no click ever comes; the lift must pick
+  const touchTeach = (win, sel, kinds) => {
+    win.__ledgerBank.teach(true);
+    const el = win.document.querySelector(sel);
+    let pageSaw = 0; win.document.body.addEventListener("click", () => pageSaw++);
+    kinds.forEach(k => {
+      const e = new win.Event(k, { bubbles: true, cancelable: true });
+      if (k.startsWith("touch")) Object.defineProperty(e, "changedTouches", { value: [{ clientX: 0, clientY: 0 }] });
+      el.dispatchEvent(e);
+      if (k === "touchstart") assert(e.defaultPrevented, "page doesn't get the press while teaching");
+    });
+    const t = J(win.__ledgerBank.scan({})).taught; win.__ledgerBank.teach(false);
+    assert.strictEqual(pageSaw, 0, "page's own handlers never ran");
+    return t;
+  };
+  const tChk = touchTeach(w, '[data-acct="1"] .bal-group:nth-child(3) .amount', ["touchstart", "touchend"]);
+  assert(tChk && !tChk.miss && tChk.v === chk.v, "touch tap picked the same amount as a click");
+  const pVisa = touchTeach(w, '[data-acct="3"] .bal-group:nth-child(2) .label', ["pointerdown", "pointerup", "click"]);
+  assert(pVisa && pVisa.v === visa.v, "pointer tap picked once");
+  ok("tap to teach works with a finger (touch or pointer, no click)");
+
   // next visit: new numbers, a new account added on top, one row moved
   let html = here("accounts.html").replace("$2,418.07", "$1,900.00").replace("$2,503.11", "$1,955.25")
     .replace("10,250", "10,400").replace("-$612.40", "-$700.15").replace("$4,387.60", "$4,299.85")
