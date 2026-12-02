@@ -1,0 +1,43 @@
+# Ledger
+
+A personal finance tracker for Android. Your data stays on your phone. It's a single HTML/JS app (`app/src/main/assets/ledger.html`) running in a native Android WebView wrapper.
+
+## Features
+
+- **Budget:** bills, categories, accounts, a minimum to keep in each account, and a monthly cycle with past months and undo/redo.
+- **Debt payoff:** APR-aware payment recommendations, payoff time and total interest.
+- **Paystubs:** enter stubs by hand or scan a photo or PDF (on-device OCR) to fill earnings, taxes and deductions.
+- **Receipts:** scan a receipt into an expense, and Ledger learns each merchant's category.
+- **Overspend carryover:** at month rollover, roll an overspent category into next month or spread it over 2 to 12 months.
+- **Budget snapshot:** writes `ledger-budget.md` and `ledger-budget.json` to a folder you pick, such as a Google Drive folder, for notes apps or other tools.
+- **Auto balance update (opt-in):**
+  - *Website:* Ledger opens the account's site in its own browser, fills your saved login and reads the balance. You tap the balance once to teach it where to look. Texted codes and security questions are supported.
+  - *App:* if the account's link opens an app, an accessibility service reads the balance from the app's screen, and a floating Read now button lets you read it yourself.
+  - Logins are encrypted on the device, unlocked with your fingerprint or PIN, excluded from backups, and only filled on the account's own site.
+
+## Install
+
+Every push to `master` publishes a signed debug build on the [Releases](../../releases) page. On your phone, download the latest `ledger-debug-N.apk` and open it. Allow installs from your browser if Android asks. Installing over an older build keeps your data.
+
+## Build
+
+Requirements: JDK 21 and the Android SDK (min SDK 24).
+
+```
+./gradlew assembleDebug
+```
+
+The APK lands in `app/build/outputs/apk/debug/`.
+
+`ledger-blank.html` is a copy of the app with empty storage, for previewing in a desktop browser.
+
+## Tests
+
+The auto-update page script is tested against fake bank pages in `tools/bank-test` (Node + jsdom):
+
+```
+node tools/bank-test/test-bankpage.js
+node tools/bank-test/test-ledger-page.js
+```
+
+All test data is made up.
