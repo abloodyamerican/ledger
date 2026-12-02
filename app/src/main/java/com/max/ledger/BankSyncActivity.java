@@ -227,24 +227,40 @@ public class BankSyncActivity extends Activity {
     private void authenticate(String why, Runnable ok, Runnable fail) {
         afterAuth = ok;
         authFailed = fail;
+        authError = "";
         if (Build.VERSION.SDK_INT >= 30) {
-            BiometricPrompt p = new BiometricPrompt.Builder(this)
-                    .setTitle(why)
-                    .setSubtitle("Ledger")
-                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG
-                            | BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-                    .build();
-            p.authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
-                @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) { authDone(true); }
-                @Override public void onAuthenticationError(int code, CharSequence msg) { authDone(false); }
-            });
-        } else {
+            try {
+                BiometricPrompt p = new BiometricPrompt.Builder(this)
+                        .setTitle(why)
+                        .setSubtitle("Ledger")
+                        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG
+                                | BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                        .build();
+                p.authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                    @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) { authDone(true); }
+                    @Override public void onAuthenticationError(int code, CharSequence msg) {
+                        authError = msg == null ? ("error " + code) : msg.toString();
+                        authDone(false);
+                    }
+                });
+                return;
+            } catch (Exception e) {
+                // fingerprint prompt not available here: fall back to the phone's own lock screen
+            }
+        }
+        try {
             KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            @SuppressWarnings("deprecation")
             Intent i = km == null ? null : km.createConfirmDeviceCredentialIntent(why, "Ledger");
             if (i == null) { authDone(true); return; } // no lock to confirm (checked earlier, so rare)
             startActivityForResult(i, AUTH_REQ);
+        } catch (Exception e) {
+            authError = "the phone's unlock screen didn't open";
+            authDone(false);
         }
     }
+
+    private String authError = "";
 
     private void authDone(boolean ok) {
         Runnable r = ok ? afterAuth : authFailed;
@@ -305,7 +321,9 @@ public class BankSyncActivity extends Activity {
     private String[] myCreds() { return creds.get(acct.optString("lid", "")); }
 
     // ---------- the login box ----------
-    private void askLogin() {
+    private void askLogin() { askLogin(""); }
+
+    private void askLogin(String prefillUser) {
         final String site = acct.optString("host");
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -315,6 +333,7 @@ public class BankSyncActivity extends Activity {
         user.setHint("User name or online ID");
         user.setSingleLine(true);
         user.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        if (prefillUser != null && !prefillUser.isEmpty()) user.setText(prefillUser);
         final EditText pass = new EditText(this);
         pass.setHint("Password");
         pass.setSingleLine(true);
@@ -342,7 +361,7 @@ public class BankSyncActivity extends Activity {
                 .create();
         d.setOnShowListener(x -> d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             final String u = user.getText().toString().trim(), p = pass.getText().toString();
-            if (u.isEmpty() || p.isEmpty()) { status("Enter both your user name and password."); return; }
+            if (u.isEmpty() || p.isEmpty()) { toast("Enter both your user name and password."); return; }
             d.dismiss();
             saveLogin(site, u, p, false);
         }));
@@ -350,6 +369,12 @@ public class BankSyncActivity extends Activity {
     }
 
     private void saveLogin(String site, String u, String p, boolean retried) {
+        try {
+            BankStore.ensureKey(); // make the lock key before unlocking, so the unlock counts for it
+        } catch (Exception e) {
+            saveFailed(site, u, "Ledger couldn't make its lock key on this phone (" + why(e) + ").");
+            return;
+        }
         Runnable doSave = () -> {
             try {
                 String lid = store.saveLogin(site, u, p);
@@ -362,13 +387,30 @@ public class BankSyncActivity extends Activity {
                 open(acct.optString("url"));
             } catch (UserNotAuthenticatedException e) {
                 if (!retried) saveLogin(site, u, p, true);
-                else { put(key, false, 0, "Ledger couldn't lock the login. Try again.", false); next(); }
+                else saveFailed(site, u, "The unlock didn't reach the login lock.");
             } catch (Exception e) {
-                put(key, false, 0, "Ledger couldn't save the login on this phone.", false);
-                next();
+                saveFailed(site, u, "Ledger couldn't save the login (" + why(e) + ").");
             }
         };
-        authenticate("Lock your " + site + " login", doSave, () -> { put(key, false, 0, "No login saved.", false); next(); });
+        authenticate("Lock your " + site + " login", doSave, () -> saveFailed(site, u,
+                authError.isEmpty() ? "Unlock cancelled." : "Unlock didn't finish: " + authError + "."));
+    }
+
+    /** Keeps the bank screen open and offers another try instead of closing. Never shows the password. */
+    private void saveFailed(String site, String u, String reason) {
+        if (finished) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Login not saved yet")
+                .setMessage(reason)
+                .setPositiveButton("Try again", (d, w) -> askLogin(u))
+                .setNegativeButton("Cancel", (d, w) -> { put(key, false, 0, "No login saved. " + reason, false); next(); })
+                .setCancelable(false)
+                .show();
+    }
+
+    private static String why(Exception e) {
+        String m = e.getMessage();
+        return e.getClass().getSimpleName() + (m == null || m.isEmpty() ? "" : ": " + (m.length() > 120 ? m.substring(0, 120) : m));
     }
 
     // ---------- every 1.2 s: look at the page and act ----------

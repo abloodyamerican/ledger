@@ -246,6 +246,9 @@ final class BankStore {
         return new String(c.doFinal(Base64.decode(p[1], Base64.NO_WRAP)), StandardCharsets.UTF_8);
     }
 
+    /** Makes the lock key now if it isn't there yet (needs no unlock). */
+    static void ensureKey() throws Exception { key(); }
+
     private static SecretKey key() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);

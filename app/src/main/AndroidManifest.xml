@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- used when you ask Claude or Hermes on the Analyze screen, and by Auto update balances -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- fingerprint or screen-lock prompt that unlocks saved bank logins (auto update) -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <!-- lets the app find a camera app for "Take a photo" on Android 11+ -->
     <queries>
