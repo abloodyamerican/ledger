@@ -5,12 +5,14 @@ import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ResolveInfo;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
@@ -77,14 +79,38 @@ public class AppReadService extends AccessibilityService {
 
     // ---------- called from Ledger ----------
 
+    /** The service is connected and can read right now. */
+    static boolean running() { return self != null; }
+
+    /** Turned on in Accessibility settings (asks Android three ways; phones differ). */
     static boolean enabled(Context c) {
-        String s = Settings.Secure.getString(c.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        if (s == null || s.isEmpty()) return false;
-        ComponentName me = new ComponentName(c, AppReadService.class);
-        for (String part : s.split(":")) {
-            ComponentName cn = ComponentName.unflattenFromString(part);
-            if (me.equals(cn)) return true;
-        }
+        if (self != null) return true;
+        String pkg = c.getPackageName(), cls = AppReadService.class.getName();
+        try {
+            AccessibilityManager am = (AccessibilityManager) c.getSystemService(Context.ACCESSIBILITY_SERVICE);
+            if (am != null) {
+                for (AccessibilityServiceInfo i : am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
+                    ResolveInfo ri = i.getResolveInfo();
+                    if (ri != null && ri.serviceInfo != null && pkg.equals(ri.serviceInfo.packageName)
+                            && cls.equals(ri.serviceInfo.name)) return true;
+                    String id = i.getId();
+                    if (id != null && id.startsWith(pkg + "/") && id.endsWith("AppReadService")) return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        try {
+            String s = Settings.Secure.getString(c.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (s != null) {
+                ComponentName me = new ComponentName(c, AppReadService.class);
+                for (String part : s.split(":")) {
+                    String t = part.trim();
+                    if (t.isEmpty()) continue;
+                    ComponentName cn = ComponentName.unflattenFromString(t);
+                    if (me.equals(cn)) return true;
+                    if (t.toLowerCase(Locale.US).startsWith(pkg.toLowerCase(Locale.US) + "/") && t.endsWith("AppReadService")) return true;
+                }
+            }
+        } catch (Exception ignored) {}
         return false;
     }
 

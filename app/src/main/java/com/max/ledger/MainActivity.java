@@ -114,6 +114,8 @@ public class MainActivity extends Activity {
     private String pendingBankResult;        // auto update result that came back before the page loaded
     private String[] appAfterEnable;         // {key,url,name}: read this app once the balance reader is turned on
     private long appAfterAt;
+    private AlertDialog appDialog;           // the balance reader setup dialog, so it never stacks
+    private String appLabelLast = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -444,7 +446,10 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    private void appStart(String key, String url, String name) {
+    private void appStart(String key, String url, String name) { appStart(key, url, name, false); }
+
+    /** force: read even if Android doesn't report the reader as on (some phones don't). */
+    private void appStart(String key, String url, String name, boolean force) {
         LinkTarget t = linkTarget(url, true);
         String nm = name == null || name.isEmpty() ? "this account" : name;
         if (t.intent == null || t.pkg == null) {
@@ -453,10 +458,11 @@ public class MainActivity extends Activity {
             return;
         }
         if (!t.installed) { appDeliver(appFail(key, "The app for this link isn't installed.")); return; }
-        if (!AppReadService.enabled(this)) {
+        if (!force && !AppReadService.enabled(this)) {
+            boolean again = appAfterEnable != null;
             appAfterEnable = new String[]{key, url, name == null ? "" : name};
             appAfterAt = SystemClock.elapsedRealtime();
-            appExplain(t.label);
+            appExplain(t.label, again);
             return;
         }
         JSONObject a = AppReadService.load(this).optJSONObject(key);
@@ -482,9 +488,31 @@ public class MainActivity extends Activity {
         appDeliver(appFail(key, "Couldn't open " + p.appLabel + "."));
     }
 
-    private void appExplain(String label) {
-        String app = label == null || label.isEmpty() ? "the app" : label;
-        new AlertDialog.Builder(this)
+    private void appExplain(String label, boolean again) {
+        if (appDialog != null && appDialog.isShowing()) appDialog.dismiss();
+        if (label != null && !label.isEmpty()) appLabelLast = label;
+        String app = appLabelLast.isEmpty() ? "the app" : appLabelLast;
+        if (again) {
+            // came back and Android still doesn't report it on: don't show the same steps forever
+            appDialog = new AlertDialog.Builder(this)
+                    .setTitle("Is Ledger balance reader on?")
+                    .setMessage("Android isn't telling Ledger that it's on yet.\n\n"
+                            + "If it already shows On in Accessibility settings, tap Try anyway and Ledger opens " + app + " and reads it.\n\n"
+                            + "If it isn't on yet, tap Open settings, then Installed apps, Ledger balance reader, and turn it on.")
+                    .setPositiveButton("Try anyway", (d, w) -> {
+                        String[] a = appAfterEnable;
+                        appAfterEnable = null;
+                        if (a != null) appStart(a[0], a[1], a[2], true);
+                    })
+                    .setNeutralButton("Open settings", (d, w) -> {
+                        try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); } catch (Exception ignored) {}
+                    })
+                    .setNegativeButton("Cancel", (d, w) -> appAfterEnable = null)
+                    .setOnCancelListener(d -> appAfterEnable = null)
+                    .show();
+            return;
+        }
+        appDialog = new AlertDialog.Builder(this)
                 .setTitle("Let Ledger read " + app)
                 .setMessage("To read a balance from an app, turn on Ledger balance reader in Android's Accessibility settings. You do this once.\n\n"
                         + "Android will warn that it can see your screen. Ledger only looks at the one app it just opened from an account's link, only until it finds the balance, and keeps only the amount. Nothing is sent anywhere.\n\n"
@@ -513,13 +541,16 @@ public class MainActivity extends Activity {
             if (p != null) {
                 if (SystemClock.elapsedRealtime() - p.at < 3000) return;
                 AppReadService.cancel();
-                appDeliver(appFail(p.key, "You came back to Ledger before the balance was read."));
+                appDeliver(appFail(p.key, AppReadService.running()
+                        ? "You came back to Ledger before the balance was read."
+                        : "Ledger balance reader isn't running. In Accessibility settings, turn it off and on again, then tap Update now."));
                 return;
             }
             String[] after = appAfterEnable;
-            if (after != null && AppReadService.enabled(this)) {
-                appAfterEnable = null;
-                if (SystemClock.elapsedRealtime() - appAfterAt < 10 * 60 * 1000) appStart(after[0], after[1], after[2]);
+            if (after != null && !(appDialog != null && appDialog.isShowing()) && SystemClock.elapsedRealtime() - appAfterAt > 1500) {
+                if (SystemClock.elapsedRealtime() - appAfterAt > 10 * 60 * 1000) { appAfterEnable = null; return; }
+                if (AppReadService.enabled(this)) { appAfterEnable = null; appStart(after[0], after[1], after[2], true); }
+                else appExplain("", true);
             }
             return;
         }
