@@ -1,0 +1,15 @@
+<!doctype html>
+<!-- Fake phone-or-email + texted code sign-in (made up, no password). -->
+<html><body>
+<h1>Sign in</h1>
+<form id="s1" onsubmit="window.__id=document.getElementById('id').value;document.getElementById('s1').style.display='none';document.getElementById('s2').style.display='block';return false">
+  <p>Enter your phone number or email. We'll send you a verification code.</p>
+  <input id="id" name="identifier" type="tel" placeholder="Phone or email">
+  <button type="submit">Request sign in code</button>
+</form>
+<form id="s2" style="display:none" onsubmit="window.__code=document.getElementById('c').value;return false">
+  <p>Enter the verification code we sent you.</p>
+  <input id="c" name="code" type="text" inputmode="numeric">
+  <button type="submit">Confirm</button>
+</form>
+</body></html>

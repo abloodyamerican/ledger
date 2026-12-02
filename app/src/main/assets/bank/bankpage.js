@@ -188,7 +188,7 @@
   }
 
   // ---------- login boxes ----------
-  var USERISH = /user|login|logon|email|e-mail|online.?id|customer|member|account.?(id|name)|sign.?in|uid|username|access.?id|card.?number/i;
+  var USERISH = /user|login|logon|email|e-mail|online.?id|customer|member|account.?(id|name)|sign.?in|uid|username|access.?id|card.?number|phone|mobile|cell/i;
   var NOT_USER = /search|zip|postal|promo|coupon|query|keyword|otp|one.?time|code|pin|captcha|amount|answer|challenge|security|secret/i;
   function attrs(el) {
     var lab = "";
@@ -211,7 +211,7 @@
       var t = (e.type || "text").toLowerCase();
       if (!/^(text|email|tel|)$/.test(t)) return;
       var a = attrs(e), s = 0;
-      if (/username|email/i.test(e.getAttribute("autocomplete") || "")) s += 4;
+      if (/username|email|^tel/i.test(e.getAttribute("autocomplete") || "")) s += 4;
       if (USERISH.test(a)) s += 3;
       if (NOT_USER.test(a)) s -= 5;
       if (pw) { // the text box right before the password box is almost always the user name
@@ -494,8 +494,10 @@
       if (b.ambiguous && !out.found) out.ambiguous = true;
       var sq = f.pw ? null : sqFind();
       if (sq) { out.sq = { q: sq.q }; out.user = false; out.userFilled = false; }
-      out.otp = !sq && otpPage(!!f.pw);
-      if (out.otp) out.otpField = otpInputs().length > 0 || codeBoxes().length >= 4;
+      var codeBox = otpInputs().length > 0 || codeBoxes().length >= 4;
+      // a phone/email box with no code box yet is the sign-in step, even if the page mentions a code
+      out.otp = !sq && otpPage(!!f.pw) && (codeBox || !f.user);
+      if (out.otp) { out.otpField = codeBox; if (codeBox) { out.user = false; out.userFilled = false; } }
       var si = (!f.pw && !f.user && !out.otp) ? signinTarget() : null;
       if (si) out.signin = squash(si.textContent || si.value || si.getAttribute("aria-label") || "").slice(0, 40);
       if (teach.on) markAll();

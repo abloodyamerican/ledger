@@ -166,5 +166,18 @@ let n = 0; const ok = m => { n++; console.log("ok -", m); };
   assert.strictEqual(w.__answered, "Rex");
   ok("reads a security question and fills the saved answer");
 
+  // phone/email + texted code, no password
+  w = page("phone-login.html", "https://login.example-cu.test/login");
+  s = J(w.__ledgerBank.scan({ hosts: HOSTS }));
+  assert(s.user && !s.pw && !s.otp, "step 1 is the phone box, not the code step: " + JSON.stringify(s));
+  let f2 = J(w.__ledgerBank.fill({ hosts: HOSTS, u: "5550100" }));
+  assert(f2.u && f2.submitted); await sleep(450);
+  assert.strictEqual(w.__id, "5550100");
+  s = J(w.__ledgerBank.scan({ hosts: HOSTS }));
+  assert(s.otp && s.otpField && !s.user && !s.pw, "step 2 is the code step: " + JSON.stringify(s));
+  assert(J(w.__ledgerBank.otpFill({ hosts: HOSTS, code: "135790" })).filled); await sleep(450);
+  assert.strictEqual(w.__code, "135790");
+  ok("signs in with a phone number and a texted code, no password");
+
   console.log(`\n${n} passed`);
 })().catch(e => { console.error("FAIL", e); process.exit(1); });

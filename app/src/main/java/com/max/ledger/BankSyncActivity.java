@@ -426,7 +426,7 @@ public class BankSyncActivity extends Activity {
         int pad = dp(20);
         box.setPadding(pad, dp(8), pad, 0);
         final EditText user = new EditText(this);
-        user.setHint("User name or online ID");
+        user.setHint("User name, email or phone number");
         user.setSingleLine(true);
         user.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         if (prefillUser != null && !prefillUser.isEmpty()) user.setText(prefillUser);
@@ -444,7 +444,14 @@ public class BankSyncActivity extends Activity {
             pass.setInputType(InputType.TYPE_CLASS_TEXT | (on ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD : InputType.TYPE_TEXT_VARIATION_PASSWORD));
             pass.setSelection(pass.getText().length());
         });
+        final CheckBox codeOnly = new CheckBox(this);
+        codeOnly.setText("No password: this site texts or emails me a code");
+        codeOnly.setOnCheckedChangeListener((b, on) -> {
+            pass.setVisibility(on ? View.GONE : View.VISIBLE);
+            show.setVisibility(on ? View.GONE : View.VISIBLE);
+        });
         box.addView(user);
+        box.addView(codeOnly);
         box.addView(pass);
         box.addView(show);
         final AlertDialog d = new AlertDialog.Builder(this)
@@ -456,8 +463,9 @@ public class BankSyncActivity extends Activity {
                 .setCancelable(false)
                 .create();
         d.setOnShowListener(x -> d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            final String u = user.getText().toString().trim(), p = pass.getText().toString();
-            if (u.isEmpty() || p.isEmpty()) { toast("Enter both your user name and password."); return; }
+            final String u = user.getText().toString().trim(), p = codeOnly.isChecked() ? "" : pass.getText().toString();
+            if (u.isEmpty()) { toast("Enter your user name, email or phone number."); return; }
+            if (p.isEmpty() && !codeOnly.isChecked()) { toast("Enter your password, or tick No password."); return; }
             d.dismiss();
             saveLogin(site, u, p, false);
         }));
@@ -555,6 +563,10 @@ public class BankSyncActivity extends Activity {
             trustBtn.setVisibility(View.GONE);
             String[] c = myCreds();
             if (c == null || now - lastSubmit < SUBMIT_GAP_MS) return;
+            if (r.optBoolean("pw") && c[1].isEmpty()) {
+                status("This page asks for a password, but this login is saved as code-only. Sign in yourself, or tap Skip.");
+                return;
+            }
             if (r.optBoolean("pw")) {
                 if (passTries >= 2) { status("The sign-in didn't go through. Check the page and sign in yourself, or tap Skip."); return; }
                 passTries++;
@@ -564,7 +576,7 @@ public class BankSyncActivity extends Activity {
                 if (userTries >= 2) { status("Ledger couldn't get past this page. Sign in yourself, or tap Skip."); return; }
                 userTries++;
                 fill(c[0], null);
-                status("Entering your user name…");
+                status(c[1].isEmpty() ? "Entering your phone number or email…" : "Entering your user name…");
             }
             lastSubmit = now;
             return;
