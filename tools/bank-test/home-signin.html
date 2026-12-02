@@ -1,0 +1,17 @@
+<!doctype html>
+<!-- Fake credit union home page (made up): no login boxes, a "Sign in" button that opens a sheet. -->
+<html><body>
+<header>
+  <a href="/">Example Credit Union</a>
+  <input type="search" name="q" placeholder="Search">
+  <button id="hdr" onclick="document.getElementById('sheet').style.display='block'">Sign in</button>
+</header>
+<main><h1>Grow your savings</h1><p>Certificates up to 4.10% APY. Get a $100 bonus when you open an account.</p>
+  <a href="/open">Open account</a> <a href="/learn">Learn more</a></main>
+<div id="sheet" role="dialog" style="display:none">
+  <h2>Member Access</h2>
+  <a id="app" href="https://example-cu.test/get-the-app">Sign in with the Example Mobile App</a>
+  <a id="web" href="https://login.example-cu.test/signin" onclick="window.__went='web';return false">Sign in with Member Access</a>
+  <a href="/enroll">Enroll in Member Access</a> <a href="/forgot">Forgotten Password</a>
+</div>
+</body></html>

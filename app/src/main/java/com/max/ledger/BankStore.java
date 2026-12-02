@@ -16,7 +16,10 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.text.Normalizer;
 import java.util.Iterator;
+import java.util.Locale;
 import java.util.UUID;
 
 import javax.crypto.Cipher;
@@ -32,7 +35,9 @@ import javax.crypto.spec.GCMParameterSpec;
  * passwords are encrypted with an Android Keystore key that only works for 30 seconds after
  * you unlock with your fingerprint or screen lock, so the file alone is useless.
  *
- * {"logins":{"<id>":{"host":"bank.com","u":"iv:ct","p":"iv:ct"}},
+ * {"logins":{"<id>":{"host":"bank.com","u":"iv:ct","p":"iv:ct",
+ *                    "qa":[{"h":"<hash of the question>","q":"iv:ct","a":"iv:ct"}]}},
+ *  "sites":{"bank.com":{"codes":"tap"|"auto"|"off","sender":"<bank's texting number>"}},
  *  "accounts":{"cash:123":{"lid":"<id>","url":"https://…","host":"bank.com","hosts":[],
  *                          "anchor":{…}|null,"pageUrl":"…","lastAt":0,"lastOk":true,"lastMsg":""}}}
  *
@@ -60,10 +65,11 @@ final class BankStore {
             JSONObject o = new JSONObject(new String(buf, 0, n, StandardCharsets.UTF_8));
             if (o.optJSONObject("logins") == null) o.put("logins", new JSONObject());
             if (o.optJSONObject("accounts") == null) o.put("accounts", new JSONObject());
+            if (o.optJSONObject("sites") == null) o.put("sites", new JSONObject());
             return o;
         } catch (Exception e) {
             JSONObject o = new JSONObject();
-            try { o.put("logins", new JSONObject()).put("accounts", new JSONObject()); } catch (Exception ignored) {}
+            try { o.put("logins", new JSONObject()).put("accounts", new JSONObject()).put("sites", new JSONObject()); } catch (Exception ignored) {}
             return o;
         }
     }
@@ -99,7 +105,12 @@ final class BankStore {
         accts.remove(key);
         if (gone != null) {
             String lid = gone.optString("lid", "");
-            if (!lid.isEmpty() && !loginUsed(accts, lid)) logins.remove(lid);
+            if (!lid.isEmpty() && !loginUsed(accts, lid)) logins.remove(lid); // its security answers go with it
+            String host = gone.optString("host", "");
+            boolean used = false;
+            Iterator<String> it = accts.keys();
+            while (it.hasNext()) { JSONObject a = accts.optJSONObject(it.next()); if (a != null && host.equals(a.optString("host"))) used = true; }
+            if (!used) o.optJSONObject("sites").remove(host);
         }
         save(o);
     }
@@ -159,6 +170,93 @@ final class BankStore {
         return new String[]{dec(l.getString("u")), dec(l.getString("p"))};
     }
 
+    // ---------- texted passcodes (per site; no secrets here) ----------
+    /** {codes: "tap" (default) | "auto" | "off", sender: "" or the bank's texting number}. */
+    JSONObject site(String host) {
+        JSONObject s = load().optJSONObject("sites").optJSONObject(host == null ? "" : host);
+        JSONObject out = new JSONObject();
+        try {
+            String c = s == null ? "tap" : s.optString("codes", "tap");
+            out.put("codes", c.equals("auto") || c.equals("off") ? c : "tap");
+            out.put("sender", s == null ? "" : s.optString("sender", ""));
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    void putSite(String host, String codes, String sender) {
+        JSONObject o = load();
+        try { o.getJSONObject("sites").put(host, new JSONObject().put("codes", codes).put("sender", sender == null ? "" : sender)); } catch (Exception ignored) {}
+        save(o);
+    }
+
+    // ---------- security questions (encrypted with the login) ----------
+    /** "What was your first pet's name?" and "what was your first pets name" match. */
+    static String norm(String q) {
+        String s = Normalizer.normalize(q == null ? "" : q, Normalizer.Form.NFKD).toLowerCase(Locale.US);
+        return s.replaceAll("[^a-z0-9]+", " ").trim();
+    }
+
+    static String qhash(String q) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(norm(q).getBytes(StandardCharsets.UTF_8));
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < 12; i++) b.append(String.format("%02x", d[i]));
+            return b.toString();
+        } catch (Exception e) {
+            return norm(q);
+        }
+    }
+
+    int questionCount(String lid) {
+        JSONObject l = load().optJSONObject("logins").optJSONObject(lid == null ? "" : lid);
+        JSONArray qa = l == null ? null : l.optJSONArray("qa");
+        return qa == null ? 0 : qa.length();
+    }
+
+    /** [{h, q, a}] decrypted. Call within 30 s of unlocking. */
+    JSONArray readQuestions(String lid) throws Exception {
+        JSONArray out = new JSONArray();
+        JSONObject l = load().optJSONObject("logins").optJSONObject(lid == null ? "" : lid);
+        JSONArray qa = l == null ? null : l.optJSONArray("qa");
+        if (qa == null) return out;
+        for (int i = 0; i < qa.length(); i++) {
+            JSONObject e = qa.optJSONObject(i);
+            if (e == null) continue;
+            out.put(new JSONObject().put("h", e.optString("h")).put("q", dec(e.getString("q"))).put("a", dec(e.getString("a"))));
+        }
+        return out;
+    }
+
+    /** Saves (or replaces) one question's answer. Call within 30 s of unlocking. */
+    void saveQuestion(String lid, String question, String answer) throws Exception {
+        String h = qhash(question), q = enc(question), a = enc(answer);
+        JSONObject o = load();
+        JSONObject l = o.getJSONObject("logins").optJSONObject(lid);
+        if (l == null) throw new Exception("no saved login");
+        JSONArray old = l.optJSONArray("qa"), qa = new JSONArray();
+        if (old != null) for (int i = 0; i < old.length(); i++) {
+            JSONObject e = old.optJSONObject(i);
+            if (e != null && !h.equals(e.optString("h"))) qa.put(e);
+        }
+        qa.put(new JSONObject().put("h", h).put("q", q).put("a", a));
+        l.put("qa", qa);
+        if (!save(o)) throw new Exception("couldn't save");
+    }
+
+    void deleteQuestion(String lid, String h) {
+        JSONObject o = load();
+        JSONObject l = o.optJSONObject("logins").optJSONObject(lid == null ? "" : lid);
+        JSONArray old = l == null ? null : l.optJSONArray("qa");
+        if (old == null) return;
+        JSONArray qa = new JSONArray();
+        for (int i = 0; i < old.length(); i++) {
+            JSONObject e = old.optJSONObject(i);
+            if (e != null && !h.equals(e.optString("h"))) qa.put(e);
+        }
+        try { l.put("qa", qa); } catch (Exception ignored) {}
+        save(o);
+    }
+
     /** Drops every saved login (the key itself was lost or reset); accounts keep their balance spot. */
     void dropAllLogins() {
         JSONObject o = load();
@@ -186,7 +284,7 @@ final class BankStore {
                 out.put(k, new JSONObject()
                         .put("site", a.optString("host"))
                         .put("login", logins.has(a.optString("lid", "-")))
-                        .put("trained", a.optJSONObject("anchor") != null)
+                        .put("trained", a.optJSONObject("anchor") != null || a.optBoolean("l4ok", false))
                         .put("lastAt", a.optLong("lastAt", 0))
                         .put("lastOk", a.optBoolean("lastOk", false))
                         .put("lastMsg", a.optString("lastMsg", "")));

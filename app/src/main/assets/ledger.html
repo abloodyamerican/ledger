@@ -2070,7 +2070,7 @@ function renderSheet(){
             <option value="card" ${F.l4type==="card"?"selected":""}>Card #</option>
           </select></label>
       </div>`;
-      body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="secu.org or app link"`);
+      body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="yourbank.com or app link"`);
       body+=autoBlockHTML();
       body+=fld("Minimum to keep open ($)","f_minKeep","number",F.minKeep||0,`oninput="fSetNum('minKeep',this.value)"`);
       body+=`<label style="display:flex;align-items:center;gap:8px;width:100%;cursor:pointer;margin-top:4px">
@@ -4135,7 +4135,7 @@ function autoStatus(){ if(!hasAuto()) return {}; try{ const o=JSON.parse(window.
 function autoKey(k,id){ return k+":"+id; }
 function autoSite(u){ return String(u||"").replace(/^[a-z]+:\/\//i,"").replace(/^www\./i,"").split(/[\/?#]/)[0].toLowerCase(); }
 function autoEligible(k,x){ return !!(AUTO_KINDS[k]&&x&&x.url&&(k!=="monthly"||(x.debt||0)>0)); }
-function autoItem(k,x){ return {key:autoKey(k,x.id),url:x.url||"",name:x.name||""}; }
+function autoItem(k,x){ const l4=String(x.last4||"").replace(/\D/g,""); return {key:autoKey(k,x.id),url:x.url||"",name:x.name||"",last4:l4.length===4?l4:""}; }
 function autoOnList(st){
   st=st||autoStatus(); const out=[];
   Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{ if(st[autoKey(k,x.id)]&&autoEligible(k,x)) out.push(autoItem(k,x)); }));
@@ -4158,33 +4158,47 @@ function autoBlockHTML(){
     !st.trained?`<span class="a">Tap Update now and tap the balance once so Ledger learns it.</span>`:
     st.lastOk?`Last updated ${esc(when)}.`:`Last try ${esc(when)}${st.lastMsg?": "+esc(st.lastMsg):""}`;
   return box(`<div style="font-size:13px">On for ${esc(site)}</div><div class="hint" style="margin-top:4px">${line}</div>
-    <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">${btn("Update now","autoRunOne()","")}${btn("Re-teach balance","autoTeach()")}${btn("Turn off","autoTurnOff()")}</div>`);
+    <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">${btn("Update now","autoRunOne()","")}${btn("Re-teach balance","autoTeach()")}${typeof window.Android!=="undefined"&&typeof window.Android.bankSettingsItems==="function"?btn("Settings","autoSettings()"):""}${btn("Turn off","autoTurnOff()")}</div>`);
 }
 function autoTurnOn(){
   const t=editing.tab, it=editing.item; if(!it||!it.url) return;
   closeSheet();
-  window.Android.bankSetup(autoKey(t,it.id),it.url,it.name||"");
+  if(typeof window.Android.bankSetupItems==="function") window.Android.bankSetupItems(JSON.stringify([autoItem(t,it)]));
+  else window.Android.bankSetup(autoKey(t,it.id),it.url,it.name||"");
 }
 function autoRunOne(){
   const t=editing.tab, it=editing.item; if(!it) return;
   closeSheet();
-  window.Android.bankRun(JSON.stringify([autoItem(t,it)]));
+  // one sign-in reads every account turned on for the same site, this one first
+  const me=autoItem(t,it), site=autoSite(it.url);
+  const same=autoOnList().filter(o=>o.key!==me.key&&autoSite(o.url)===site);
+  window.Android.bankRun(JSON.stringify([me,...same]));
 }
 function autoTeach(){
   const t=editing.tab, it=editing.item; if(!it) return;
   closeSheet();
-  window.Android.bankTeach(autoKey(t,it.id),it.url||"",it.name||"");
+  if(typeof window.Android.bankTeachItems==="function") window.Android.bankTeachItems(JSON.stringify([autoItem(t,it)]));
+  else window.Android.bankTeach(autoKey(t,it.id),it.url||"",it.name||"");
+}
+function autoSettings(){
+  const t=editing.tab, it=editing.item; if(!it) return;
+  closeSheet();
+  window.Android.bankSettingsItems(JSON.stringify([autoItem(t,it)]));
 }
 function autoTurnOff(){
   const t=editing.tab, it=editing.item; if(!it) return;
-  if(!confirm(`Turn off auto update for ${it.name||"this account"} and delete its saved login from this phone?`)) return;
+  if(!confirm(`Turn off auto update for ${it.name||"this account"} and delete its saved login and security answers from this phone?`)) return;
   closeSheet();
   window.Android.bankForget(autoKey(t,it.id));
 }
 function autoRunAll(){
-  const list=autoOnList(); if(!list.length) return;
+  // accounts on the same site next to each other, so one sign-in covers them all
+  const list=autoOnList().map((o,i)=>({o,i,s:autoSite(o.url)}));
+  const first={}; list.forEach(x=>{ if(!(x.s in first)) first[x.s]=x.i; });
+  list.sort((a,b)=>first[a.s]-first[b.s]||a.i-b.i);
+  if(!list.length) return;
   closeSheet();
-  window.Android.bankRun(JSON.stringify(list));
+  window.Android.bankRun(JSON.stringify(list.map(x=>x.o)));
 }
 function autoUBHTML(){
   if(!hasAuto()) return "";
@@ -4198,17 +4212,19 @@ function autoChip(st,k,x){ return st[autoKey(k,x.id)]?'<span class="chip" title=
 // The auto update screen closed: apply the balances it read (one undo step for all of them)
 window.ledgerBankResult=function(o){
   try{
-    if(o&&o.mode==="forget"){ banner="Auto update off. The saved login is deleted from this phone."; render(); return; }
+    if(o&&o.mode==="settings") return;
+    if(o&&o.mode==="forget"){ banner="Auto update off. The saved login and security answers are deleted from this phone."; render(); return; }
     const res=(o&&Array.isArray(o.results))?o.results:[], ch=[], bad=[];
     res.forEach(r=>{
       const key=String(r&&r.key||""), i=key.indexOf(":"); if(i<0) return;
       const k=key.slice(0,i), id=Number(key.slice(i+1)), f=VALUE_FIELD[k], x=(S[k]||[]).find(y=>y.id===id);
       if(!x||!f) return;
+      if(r.info){ bad.push(`${x.name}: ${r.info}`); return; }
       if(r.ok){
         const v=Math.round(Number(r.amount)*100)/100; if(!isFinite(v)) return;
         const old=Math.round(Number(x[f]||0)*100)/100;
         ch.push({k,id,f,v,old,name:x.name,link:x.link});
-      } else if(r.msg&&r.msg!=="Stopped") bad.push(`${x.name}: ${r.msg}`);
+      } else bad.push(`${x.name}: ${r.msg==="Stopped"?"stopped before the balance was read":(r.msg||"not updated")}`);
     });
     const moved=ch.filter(c=>Math.abs(c.v-c.old)>0.004);
     if(moved.length){
@@ -4222,7 +4238,7 @@ window.ledgerBankResult=function(o){
     }
     const parts=[];
     if(ch.length) parts.push("Updated from the site: "+ch.map(c=>`${c.name} ${fmt(c.v)}`+(Math.abs(c.v-c.old)>0.004?"":" (no change)")).join(", "));
-    if(bad.length) parts.push("Not updated: "+bad.join("; "));
+    if(bad.length) parts.push((ch.length?"Not updated: ":"")+bad.join("; "));
     if(parts.length) banner=parts.join(". ");
     render();
     if(moved.length) undoToast(`Updated ${moved.length} balance${moved.length>1?"s":""}`);

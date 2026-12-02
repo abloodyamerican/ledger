@@ -1,0 +1,8 @@
+<!doctype html>
+<!-- Fake passcode delivery choice (made up). -->
+<html><body>
+<h1>Secure your sign in</h1><p>Select a delivery method to receive a one time passcode.</p>
+<label><input type="radio" name="m" value="sms" checked> XXXXXX 0000 (SMS/text)</label>
+<label><input type="radio" name="m" value="voice"> XXXXXX 0000 (voice/call)</label>
+<button type="button">Cancel</button><button type="button" onclick="window.__sent=document.querySelector('input[name=m]:checked').value">Send passcode</button>
+</body></html>

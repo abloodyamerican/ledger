@@ -64,6 +64,8 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     // auto-crop for camera scans (runs through Google Play services, nothing uploaded)
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
+    // auto update: "One tap" texted passcodes (Android asks you before Ledger sees the text)
+    implementation("com.google.android.gms:play-services-auth-api-phone:18.1.0")
     // Analyze > Ask Claude (uses your own Anthropic API key)
     implementation("com.anthropic:anthropic-java:3.14.0")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")

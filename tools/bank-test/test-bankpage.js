@@ -99,5 +99,72 @@ let n = 0; const ok = m => { n++; console.log("ok -", m); };
   assert(!s.found && s.count === 0);
   ok("reports nothing on a page without the balance");
 
+  // home page: no login boxes; Ledger presses Sign in, then "Sign in with Member Access" (not the app one)
+  w = page("home-signin.html", "https://example-cu.test/");
+  s = J(w.__ledgerBank.scan({ hosts: HOSTS }));
+  assert(!s.pw && !s.user && !s.otp, "home has no login boxes: " + JSON.stringify(s));
+  assert.strictEqual(s.signin, "Sign in");
+  assert(J(w.__ledgerBank.signin({ hosts: HOSTS })).clicked); await sleep(150);
+  s = J(w.__ledgerBank.scan({ hosts: HOSTS }));
+  assert.strictEqual(s.signin, "Sign in with Member Access");
+  assert(J(w.__ledgerBank.signin({ hosts: HOSTS })).clicked); await sleep(150);
+  assert.strictEqual(w.__went, "web");
+  w = page("home-signin.html", "https://example-cu.test.evil.example/");
+  assert(J(w.__ledgerBank.signin({ hosts: HOSTS })).refused);
+  ok("gets from a home page to the sign-in page, skipping the mobile-app button");
+
+  // a login on a subdomain of the saved site is allowed
+  w = page("login-one-page.html", "https://login.example-cu.test/signin");
+  assert(J(w.__ledgerBank.scan({ hosts: HOSTS })).hostOk);
+  ok("allows the login on a subdomain of the account's site");
+
+  // passcode step: seen as a passcode page, never filled with the user name
+  w = page("otp.html", "https://login.example-cu.test/mfa");
+  s = J(w.__ledgerBank.scan({ hosts: HOSTS }));
+  assert(s.otp && !s.user && !s.pw && !s.signin, JSON.stringify(s));
+  ok("spots the one-time passcode step and leaves it to you");
+
+  // dashboard with several accounts: pick each by its last 4 digits
+  w = page("dashboard.html", "https://login.example-cu.test/dashboard");
+  const by = l4 => J(w.__ledgerBank.scan({ hosts: HOSTS, last4: l4 }));
+  s = by("1111"); assert(s.l4seen && s.found && s.found.v === 812.4 && !s.otp, JSON.stringify(s));
+  assert.strictEqual(by("2222").found.v, 300.05);
+  assert.strictEqual(by("3333").found.v, 1204.77, "card: current balance, not available credit");
+  assert.strictEqual(by("4444").found.v, 51);
+  s = by("9999"); assert(!s.l4seen && !s.found);
+  assert(!by("1111").signin, "no sign-in button on the signed-in page");
+  ok("reads each account's balance by its last 4 digits on a multi-account page");
+
+  // a learned spot still picks the other amount in the same row when asked to
+  const avail = teach(w, '[href="/a/3"] .amt:nth-child(4) .v');
+  assert.strictEqual(avail.v, 3795.23);
+  assert.strictEqual(J(w.__ledgerBank.scan({ hosts: HOSTS, last4: "3333", anchor: avail.anchor })).found.v, 3795.23);
+  ok("a tap-taught spot wins inside the matched row");
+
+  // passcode: ask the site to text it (text, not voice), then type the code and press Verify
+  w = page("otp-send.html", "https://login.example-cu.test/mfa");
+  s = J(w.__ledgerBank.scan({ hosts: HOSTS }));
+  assert(s.otp && !s.otpField, JSON.stringify(s));
+  assert(J(w.__ledgerBank.otpSend({ hosts: HOSTS })).sent); await sleep(400);
+  assert.strictEqual(w.__sent, "sms");
+  w = page("otp.html", "https://login.example-cu.test/mfa");
+  let pressed = 0; w.document.querySelectorAll("button")[1].addEventListener("click", () => pressed++);
+  s = J(w.__ledgerBank.scan({ hosts: HOSTS }));
+  assert(s.otp && s.otpField);
+  assert(J(w.__ledgerBank.otpFill({ hosts: HOSTS, code: "482913" })).filled); await sleep(400);
+  assert.strictEqual(w.document.getElementById("pc").value, "482913"); assert.strictEqual(pressed, 1, "pressed Verify passcode");
+  w = page("otp.html", "https://example-cu.test.evil.example/mfa");
+  assert(!J(w.__ledgerBank.otpFill({ hosts: HOSTS, code: "482913" })).filled);
+  ok("sends the passcode by text, fills it and presses Verify, only on the bank's site");
+
+  // security question: read the question, fill only the answer box (not as a password)
+  w = page("question.html", "https://login.example-cu.test/challenge");
+  s = J(w.__ledgerBank.scan({ hosts: HOSTS }));
+  assert(s.sq && s.sq.q === "What was the name of your first pet?" && !s.pw && !s.user && !s.otp, JSON.stringify(s));
+  assert(!J(w.__ledgerBank.fill({ hosts: HOSTS, u: "u", p: "p" })).p, "never types the password into the answer box");
+  assert(J(w.__ledgerBank.answer({ hosts: HOSTS, a: "Rex" })).filled); await sleep(450);
+  assert.strictEqual(w.__answered, "Rex");
+  ok("reads a security question and fills the saved answer");
+
   console.log(`\n${n} passed`);
 })().catch(e => { console.error("FAIL", e); process.exit(1); });

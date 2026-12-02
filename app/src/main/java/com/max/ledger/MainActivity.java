@@ -1198,6 +1198,22 @@ public class MainActivity extends Activity {
 
         /** Turns auto update off and deletes the saved login (and that site's cookies). */
         @JavascriptInterface
+        public void bankSetupItems(final String itemsJson) {
+            bankOpen("setup", itemsJson, true);
+        }
+
+        @JavascriptInterface
+        public void bankTeachItems(final String itemsJson) {
+            bankOpen("run", itemsJson, true);
+        }
+
+        /** Text passcodes and saved security questions for one account. */
+        @JavascriptInterface
+        public void bankSettingsItems(final String itemsJson) {
+            bankOpen("settings", itemsJson, false);
+        }
+
+        @JavascriptInterface
         public void bankForget(final String key) {
             bankOpen("forget", bankItems(key, "", ""), false);
         }
