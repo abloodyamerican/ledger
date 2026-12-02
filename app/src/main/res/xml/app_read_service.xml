@@ -5,7 +5,7 @@
     android:description="@string/app_read_desc"
     android:summary="@string/app_read_summary"
     android:packageNames="com.max.ledger"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewClicked"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
     android:notificationTimeout="300"

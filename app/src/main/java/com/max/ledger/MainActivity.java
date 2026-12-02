@@ -446,10 +446,13 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    private void appStart(String key, String url, String name) { appStart(key, url, name, false); }
+    private void appStart(String key, String url, String name) { appStart(key, url, name, false, false); }
 
-    /** force: read even if Android doesn't report the reader as on (some phones don't). */
-    private void appStart(String key, String url, String name, boolean force) {
+    private void appStart(String key, String url, String name, boolean force) { appStart(key, url, name, force, false); }
+
+    /** force: read even if Android doesn't report the reader as on (some phones don't).
+     *  slow: a second try that waits longer for the app to load. */
+    private void appStart(String key, String url, String name, boolean force, boolean slow) {
         LinkTarget t = linkTarget(url, true);
         String nm = name == null || name.isEmpty() ? "this account" : name;
         if (t.intent == null || t.pkg == null) {
@@ -475,7 +478,11 @@ public class MainActivity extends Activity {
             p.pickId = a.optString("pickId", "");
             p.pickLabel = a.optString("pickLabel", "");
             p.pickRank = a.optInt("pickRank", -1);
+            JSONArray st = a.optJSONArray("steps");
+            if (st != null) p.setSteps(st.toString());
         }
+        p.url = url == null ? "" : url;
+        p.slow = slow;
         p.at = SystemClock.elapsedRealtime();
         AppReadService.start(p);
         Intent i = new Intent(t.intent).setPackage(t.pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -570,10 +577,7 @@ public class MainActivity extends Activity {
                 .setTitle("Which is the balance for " + r.name + "?")
                 .setItems(rows, (d, w) -> {
                     done[0] = true;
-                    if (w >= c.size()) {
-                        appDeliver(appFail(r.key, "Not saved. Open " + r.appLabel + " to where the balance shows, then tap Update now."));
-                        return;
-                    }
+                    if (w >= c.size()) { appRetryAsk(r); return; }
                     final AppReadService.Cand pick = c.get(w);
                     AppReadService.edit(this, r.key, a -> a.put("pickId", pick.id).put("pickLabel", pick.label).put("pickRank", pick.rank));
                     r.ok = true;
@@ -581,8 +585,30 @@ public class MainActivity extends Activity {
                     r.amount = AppReadService.plain(pick.value);
                     appDeliver(r);
                 })
+                .setNeutralButton("Try again", (d, w) -> {
+                    done[0] = true;
+                    appStart(r.key, r.url, r.name, true, true);
+                })
                 .setOnDismissListener(d -> {
                     if (!done[0]) appDeliver(appFail(r.key, "Not saved: no amount was picked."));
+                })
+                .show();
+    }
+
+    /** None of the amounts was the balance: most likely the app hadn't finished loading. */
+    private void appRetryAsk(final AppReadService.Result r) {
+        final boolean[] done = {false};
+        new AlertDialog.Builder(this)
+                .setTitle("Try again?")
+                .setMessage("The balance may not have loaded yet. Ledger opens " + r.appLabel
+                        + " again and waits longer before reading it. If it asks, unlock it or open the screen that shows the balance.")
+                .setPositiveButton("Try again", (d, w) -> {
+                    done[0] = true;
+                    appStart(r.key, r.url, r.name, true, true);
+                })
+                .setNegativeButton("Cancel", (d, w) -> {})
+                .setOnDismissListener(d -> {
+                    if (!done[0]) appDeliver(appFail(r.key, "Not saved. Open " + r.appLabel + " to where the balance shows, then tap Update now."));
                 })
                 .show();
     }
@@ -598,6 +624,7 @@ public class MainActivity extends Activity {
         AppReadService.edit(this, r.key, a -> {
             a.put("lastAt", System.currentTimeMillis()).put("lastOk", r.ok).put("lastMsg", r.ok ? "" : r.msg);
             if (r.ok) a.put("on", true);
+            if (r.ok && r.steps != null) a.put("steps", new JSONArray(r.steps));
         });
         String json;
         try {
@@ -1537,7 +1564,7 @@ public class MainActivity extends Activity {
         /** Forget which amount is the balance, then read the app again and pick it. */
         @JavascriptInterface
         public void appTeach(final String key, final String url, final String name) {
-            AppReadService.edit(MainActivity.this, key, a -> { a.remove("pickId"); a.remove("pickLabel"); a.remove("pickRank"); });
+            AppReadService.edit(MainActivity.this, key, a -> { a.remove("pickId"); a.remove("pickLabel"); a.remove("pickRank"); a.remove("steps"); });
             runOnUiThread(() -> appStart(key, url, name));
         }
 

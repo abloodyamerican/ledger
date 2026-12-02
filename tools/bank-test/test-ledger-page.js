@@ -104,7 +104,7 @@ ok("the App/Website switch overrides what Ledger picked");
 appSt["cash:4"] = { mode: "", on: true, picked: false, lastAt: 0, lastOk: false, lastMsg: "" };
 w.eval("APP_ST=null");
 w.openEdit("cash", 4);
-assert(sheet().includes("On for Example Pay") && sheet().includes("pick which amount is the balance"));
+assert(sheet().includes("On for Example Pay") && sheet().includes("tap Read now"));
 w.appRunOne();
 assert.deepStrictEqual(calls.pop(), ["appRun", "cash:4", "exampleapp://home", "Test Wallet"]);
 w.openUpdateBalances();

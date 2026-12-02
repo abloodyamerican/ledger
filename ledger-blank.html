@@ -4173,10 +4173,10 @@ function autoSetMode(m){
 function appBlockInner(t,it,a,li,btn){
   const app=esc(li.label||"the app");
   if(!a.on) return `<div style="font-size:13px;margin-bottom:6px">Read the balance from ${app}?</div>
-    <div class="hint">Ledger opens ${app}, reads the balance off its screen and comes back. The first time, you pick which amount is the balance. It needs Android's accessibility permission once, and Ledger walks you through it. It only looks at the app it just opened, and keeps only the amount.</div>
+    <div class="hint">Ledger opens ${app}, reads the balance off its screen and comes back. If the balance isn't on the first screen, go to it and tap Read now on Ledger's bubble; Ledger remembers those taps for next time. The first time, you pick which amount is the balance. It needs Android's accessibility permission once, and Ledger walks you through it. It only looks at the app it just opened, and keeps only the amount.</div>
     <div style="display:flex;gap:8px;margin-top:8px">${btn("Turn on","appTurnOn()","")}</div>`;
   const when=a.lastAt?agoText(a.lastAt):"not yet";
-  const line=!a.lastAt?`Not read yet. Tap Update now${a.picked?"":" and pick which amount is the balance"}.`:
+  const line=!a.lastAt?`Not read yet. Tap Update now${a.picked?"":", go to the balance if it isn't on the first screen, and tap Read now"}.`:
     a.lastOk?`Last updated ${esc(when)}.`:`Last try ${esc(when)}${a.lastMsg?": "+esc(a.lastMsg):""}`;
   return `<div style="font-size:13px">On for ${app}</div><div class="hint" style="margin-top:4px">${line}</div>
     <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">${btn("Update now","appRunOne()","")}${btn("Pick balance again","appTeachOne()")}${btn("Turn off","appTurnOffOne()")}</div>`;
