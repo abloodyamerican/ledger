@@ -2774,21 +2774,88 @@ function parseStubGrid(grid){
   [out.earnings,out.deductions,out.taxes,out.pto].forEach(a=>a.forEach(o=>delete o._k));
   return out;
 }
+// OCR slips in dates and labels: "Datè" (accent), "11121/2026" (the slash read as a 1)
+function scanFixText(r){
+  let t=String(r).normalize("NFD").replace(/[\u0300-\u036f]/g,"");
+  const ok=(m,d)=>+m>=1&&+m<=12&&+d>=1&&+d<=31;
+  t=t.replace(/(?<![\d\/])(\d\d)[1lI|](\d\d)\/(\d{4})(?!\d)/g,(all,m,d,y)=>ok(m,d)?`${m}/${d}/${y}`:all);
+  t=t.replace(/(?<![\d\/])(\d\d)\/(\d\d)[1lI|](20\d\d)(?!\d)/g,(all,m,d,y)=>ok(m,d)?`${m}/${d}/${y}`:all);
+  return t;
+}
 function parseStub(rows,grid){
+  rows=rows.map(scanFixText);
   const out=parseStubText(rows);
+  let p=out;
   if(grid&&grid.length&&grid[0]&&grid[0].toks){
     const g=parseStubGrid(grid);
     if(g.multi&&g.earnings.length+g.taxes.length+g.deductions.length){
       ["start","end","payDate"].forEach(k=>{ g[k]=out[k]; });
       ["gross","net","ded","tax"].forEach(k=>{ if(g.totals[k]==null&&out.totals[k]!=null) g.totals[k]=out.totals[k]; });
       delete g.multi; g.full=true;
-      return scanFixPayDate(g,rows);
+      p=g;
     }
   }
-  return scanFixPayDate(out,rows);
+  scanFixPayDate(p,rows);
+  scanFixNet(p,rows);
+  scanFixDigits(p);
+  return p;
+}
+// Net pay = gross - taxes - deductions. When the net read from the totals block doesn't fit (the year-to-date
+// net slid onto the current row, say), take the "Total Net Pay" / "Deposit Amount" / "Check Amount" figure that does.
+function scanFixNet(p,rows){
+  const t=p.totals, v=k=>t[k]&&t[k][0];
+  const cands=[];
+  rows.forEach(r=>{ const re=/(deposit amount|total net pay|net pay|check amount|net check)\s*:?\s*\$?\s*([\d,]+\.\d\d)/ig; let m;
+    while((m=re.exec(r))){ const n=scanNum(m[2]); if(n>0) cands.push(n); } });
+  const g=v("gross"), net=v("net");
+  if(g!=null&&v("tax")!=null&&v("ded")!=null){
+    const exp=Math.round((g-v("tax")-v("ded"))*100)/100;
+    if(net==null||Math.abs(net-exp)>0.05){ const c=cands.find(n=>Math.abs(n-exp)<=0.05); if(c!=null){ t.net=[c]; return p; } }
+  }
+  if(g!=null&&net!=null&&net>g){ const c=cands.find(n=>n<=g); t.net=c!=null?[c]:undefined; if(!t.net) delete t.net; }
+  else if(net==null&&cands.length) t.net=[cands[0]];
+  return p;
+}
+// One digit misread ("3.38" for "3.98") leaves a section a little off its printed total. If exactly one line can be
+// fixed by changing one digit, and its year-to-date agrees, fix it and say so on the scan banner.
+function scanFixDigits(p){
+  
+  const sec=[["earnings","cur","ytd","gross"],["taxes","cur","ytd","tax"],["deductions","eeCur","eeYtd","ded"]];
+  sec.forEach(([k,f,yf,tk])=>{
+    const arr=p[k], tot=p.totals[tk]&&p.totals[tk][0]; if(!arr||!arr.length||tot==null) return;
+    const sum=Math.round(arr.reduce((s,o)=>s+(o[f]||0),0)*100)/100, gap=Math.round((tot-sum)*100)/100;
+    if(Math.abs(gap)<=0.05||Math.abs(gap)>=100) return;
+    const oneDigit=(a,b)=>{ const x=a.toFixed(2), y=b.toFixed(2); if(x.length!==y.length) return false; let n=0; for(let i=0;i<x.length;i++) if(x[i]!==y[i]) n++; return n===1; };
+    // the usual year-to-date / current ratio (same number of paychecks so far on most lines)
+    const ratios=arr.filter(o=>o[f]>0&&o[yf]>0).map(o=>Math.round(o[yf]/o[f]*100)/100), cnt={};
+    ratios.forEach(r=>cnt[r]=(cnt[r]||0)+1);
+    const mode=+Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a])[0]||0;
+    let c=arr.filter(o=>(o[f]||0)>0&&o[f]+gap>0&&oneDigit(o[f],Math.round((o[f]+gap)*100)/100));
+    if(c.length>1&&mode) c=c.filter(o=>o[yf]>0&&Math.abs(o[yf]/(o[f]+gap)-mode)<=0.01*mode);
+    if(c.length!==1) return;
+    const o=c[0], from=o[f], to=Math.round((from+gap)*100)/100;
+    if(mode&&o[yf]>0&&Math.abs(o[yf]/to-mode)>0.01*mode&&Math.abs(o[yf]/from-mode)<=0.01*mode) return; // the old figure fit its YTD better
+    o[f]=to; (p.fixes=p.fixes||[]).push({name:o.name,from,to});
+  });
+  return p;
 }
 // a misread year ("11/27/2028") puts the pay date far from the pay period; use another dated line that fits
 function scanFixPayDate(p,rows){
+  // the check date's value slid onto the "Period Start" line: that line holds two dates, and the start is the one before the end
+  if(p.start&&p.end&&p.start>=p.end){
+    const own=d=>{ const g=(Date.parse(p.end)-Date.parse(d))/864e5; return g>0&&g<=40; };
+    for(const r of rows){
+      if(!/start|begin/i.test(r)) continue;
+      const ds=scanDates(r), d=ds.find(x=>own(x.d));
+      if(d){ const other=ds.find(x=>x.d===p.start); if(!p.payDate&&other) p.payDate=other.d; p.start=d.d; break; }
+    }
+  }
+  if(!p.payDate&&p.end){   // "Check Date" with its date on the line below: take a dated line soon after the period ends
+    const fit=d=>{ const g=(Date.parse(d)-Date.parse(p.end))/864e5; return g>=0&&g<=45; };
+    const pick=rows.filter(r=>!/per[il1]od/i.test(r)).map(r=>({r,d:scanDates(r).find(x=>fit(x.d))})).filter(x=>x.d);
+    const best=pick.find(x=>/\bdate\b/i.test(x.r))||pick[0];
+    if(best) p.payDate=best.d.d;
+  }
   if(!p.payDate||!p.end) return p;
   // a pay date far in the future is a misread year ("2028"): take another date line, or the same day in a believable year
   const soon=Date.now()+45*864e5;
@@ -3067,7 +3134,7 @@ function scanApplyStub(rows,grid){
   if(t.tax) chk("Taxes",s.tax,t.tax[0]);
   if(t.ded) chk("Deductions",s.eeDed,t.ded[0]);
   if(t.net) chk("Net pay",s.cur.net,t.net[0]);
-  F.scan={checks,unmatched,full:!!p.full,jid,added,um:um.filter(x=>x.name),raw:rows,counts:{e:p.earnings.length,d:p.deductions.length,t:p.taxes.length}};
+  F.scan={checks,unmatched,full:!!p.full,jid,fixes:p.fixes||[],added,um:um.filter(x=>x.name),raw:rows,counts:{e:p.earnings.length,d:p.deductions.length,t:p.taxes.length}};
   scanCtx=null;
   renderSheet();
 }
@@ -3079,11 +3146,19 @@ function scanBannerHTML(){
   return `<div style="width:100%;border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px">
     <div style="font-weight:700;font-size:13px">📷 Scanned — read ${sc.counts.e} earnings, ${sc.counts.d} deductions, ${sc.counts.t} taxes</div>
     <div class="hint" style="margin:4px 0">Check every amount against the paper before saving. OCR can misread digits.</div>
-    ${chk||'<div class="sub">No printed totals found to cross-check.</div>'}${un}${scanPickHTML()}
+    ${chk||'<div class="sub">No printed totals found to cross-check.</div>'}${(sc.fixes||[]).map(x=>`<div class="sub" style="color:var(--amber)">Fixed a misread on ${esc(x.name)}: ${fmt(x.from)} → ${fmt(x.to)}, so it adds up to the stub's total. Check it on the paper.</div>`).join("")}${un}${scanPickHTML()}
+    <div style="display:flex;justify-content:flex-end;margin-top:6px"><button class="btn" style="width:auto;padding:4px 12px;font-size:12px" onclick="scanCopyText(this)">Copy recognised text</button></div>
     <details style="margin-top:6px"><summary class="hint">Show recognised text</summary><pre style="white-space:pre-wrap;font-size:11px;color:var(--dim);max-height:200px;overflow:auto">${sc.raw.map(esc).join("\n")}</pre></details>
   </div>`;
 }
 
+function scanCopyText(btn){
+  const sc=F&&F.scan; if(!sc) return;
+  const txt=sc.raw.join("\n");
+  const done=ok=>{ if(btn) btn.textContent=ok?"Copied":"Couldn't copy"; };
+  const legacy=()=>{ const ta=document.createElement("textarea"); ta.value=txt; ta.style.position="fixed"; ta.style.opacity="0"; document.body.appendChild(ta); ta.select(); let ok=false; try{ ok=document.execCommand("copy"); }catch(e){} ta.remove(); done(ok); };
+  if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(()=>done(true)).catch(legacy); else legacy();
+}
 // a new line from the stub that is really one you already had: pick it once, and later scans remember
 function scanPickHTML(){
   const sc=F&&F.scan; if(!sc||!sc.added||!sc.um) return "";
