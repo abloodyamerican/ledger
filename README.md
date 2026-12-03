@@ -9,6 +9,7 @@ A personal finance tracker for Android. Your data stays on your phone. It's a si
 - **Paystubs:** enter stubs by hand or scan a photo or PDF (on-device OCR) to fill earnings, taxes and deductions.
 - **Receipts:** scan a receipt into an expense, and Ledger learns each merchant's category.
 - **Overspend carryover:** at month rollover, roll an overspent category into next month or spread it over 2 to 12 months.
+- **Budgets that follow accounts:** turn on "Budget follows an account" on a spending category and pick a main account, plus backups in order. What's left in the budget is what's left in the first account that still has money (bank: balance minus keep-at-least; card: limit minus debt). Several categories can share one account. Synced budgets reset to the account each month, never carry overspending, and count only what they spent in your monthly totals.
 - **Budget snapshot:** writes `ledger-budget.md` and `ledger-budget.json` to a folder you pick, such as a Google Drive folder, for notes apps or other tools.
 - **Auto balance update (opt-in):**
   - *Website:* Ledger opens the account's site in its own browser, fills your saved login and reads the balance. You tap the balance once to teach it where to look. Texted codes and security questions are supported.
@@ -38,6 +39,7 @@ The auto-update page script is tested against fake bank pages in `tools/bank-tes
 ```
 node tools/bank-test/test-bankpage.js
 node tools/bank-test/test-ledger-page.js
+node tools/bank-test/test-budget-sync.js
 ```
 
 All test data is made up.

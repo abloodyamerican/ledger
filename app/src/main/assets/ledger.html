@@ -264,6 +264,7 @@ function incomeFor(d,key){
 }
 function monthSnapshot(d,key,how){
   const sum=(a,f)=>c2((a||[]).reduce((t,x)=>t+(Number(f(x))||0),0));
+  syncCatBudgets(d);
   const cats=[]; CARRY_CATS.forEach(k=>(d[k]||[]).forEach(m=>cats.push({k,id:m.id,n:m.name||"",b:c2(m.budget),s:c2(m.spent),ci:carryIn(m)})));
   const bills=(d.monthly||[]).map(b=>({id:b.id,n:b.name||"",a:c2(payAmt(b)),p:!!b.paid,an:b.fromAnnual?1:0}));
   const cash=sum(d.cash,a=>a.amt), sav=sum((d.cash||[]).filter(a=>a.savings),a=>a.amt), inv=sum(d.invest,a=>a.amt);
@@ -328,6 +329,8 @@ function migrate(d){
   d.monthKey=mk;
   if(d.cycleKey&&!(d.cycleKey>mk)) delete d.cycleKey;  // calendar has caught up with the cycle
   rollAnnual(d);
+  ["misc","health","transport"].forEach(k=>(d[k]||[]).forEach(m=>{ if(m.sync!==undefined){ m.sync=!!m.sync; m.syncFrom=(Array.isArray(m.syncFrom)?m.syncFrom:[]).filter(r=>typeof r==="string"&&r); } }));
+  syncCatBudgets(d);
   return d;
 }
 // An annual bill whose due date lands in the current month gets mirrored into the
@@ -402,6 +405,7 @@ function trackUndo(cur){
   redoStack=[]; newStep=false; lastChangeAt=now;
 }
 function persist(){
+  syncCatBudgets(S);
   const cur=undoKey(S);
   trackUndo(cur);
   // the rebalance Undo/Keep bar only lasts until you change something else
@@ -556,6 +560,88 @@ function acctName(ref){
   const it=(k==="cash"?S.cash:S.credit).find(x=>x.id===id);
   return it?it.name:"";
 }
+// ---------- budgets that follow accounts ----------
+// A spending category can follow real accounts: m.sync on, m.syncFrom = ordered refs
+// ("cash:id"/"credit:id"), main account first, then backups. What's left to spend is the
+// first account in that list that still has money (bank: balance minus its keep-at-least,
+// card: limit minus debt), so a backup takes over once the main one runs out. The budget
+// is set to spent + that, so bars and over-budget checks keep working. Several categories
+// can follow the same account; each shows the whole shared amount, and totals count synced
+// categories only by what they spent (the money already sits in its own account).
+function acctAvail(ref,d){
+  d=d||S; const [k,idRaw]=String(ref||"").split(":"); const id=Number(idRaw);
+  if(k==="cash"){ const a=(d.cash||[]).find(x=>x.id===id); return a?{name:a.name,kind:"cash",avail:c2((Number(a.amt)||0)-(Number(a.minKeep)||0))}:null; }
+  if(k==="credit"){ const x=(d.credit||[]).find(x=>x.id===id); return x?{name:x.name,kind:"credit",avail:c2((Number(x.limit)||0)-(Number(x.debt)||0))}:null; }
+  return null;
+}
+function syncSource(m,d){
+  if(!m||!m.sync) return null;
+  const list=(Array.isArray(m.syncFrom)?m.syncFrom:[]).map(ref=>{ const a=acctAvail(ref,d); return a?{ref,...a}:null; }).filter(Boolean);
+  if(!list.length) return null;
+  const i=list.findIndex(a=>a.avail>0.004), pick=i>=0?i:0;
+  return {...list[pick],backup:pick>0,all:list};
+}
+function syncCatBudgets(d){
+  d=d||S;
+  ["misc","health","transport"].forEach(k=>(d[k]||[]).forEach(m=>{
+    const s=syncSource(m,d); if(s) m.budget=Math.max(0,c2((Number(m.spent)||0)+s.avail));
+  }));
+}
+// Other categories that follow the same account right now
+function syncSharers(m,src){
+  return [...S.misc,...(S.health||[]),...(S.transport||[])].filter(x=>x.id!==m.id&&x.sync).filter(x=>{ const s=syncSource(x); return s&&s.ref===src.ref; });
+}
+// Budget total for a list: synced categories count only what they spent
+const budgetSum=arr=>(arr||[]).reduce((s,m)=>s+(syncSource(m)?(Number(m.spent)||0):(Number(m.budget)||0)),0);
+function syncLineHTML(m){
+  const s=syncSource(m); if(!s) return "";
+  const sh=syncSharers(m,s);
+  return `<div class="hint" style="margin-top:3px">Follows <b>${esc(s.name)}</b>${s.backup?" (backup, main is empty)":""} · <span class="${s.avail<0?"r":""}">${fmt(s.avail)} left</span>${sh.length?` · shared with ${sh.map(x=>esc(x.name)).join(", ")}`:""}</div>`;
+}
+function syncAcctOpts(){
+  return [...S.cash.map(a=>({ref:"cash:"+a.id,label:a.name+" (bank)"})),...S.credit.map(x=>({ref:"credit:"+x.id,label:x.name+" (card)"}))];
+}
+function syncBlockHTML(){
+  const opts=syncAcctOpts();
+  if(!opts.length) return `<div class="hint" style="margin:6px 0">Add a bank account or card first to let this budget follow its balance.</div>`;
+  const on=!!F.sync, list=Array.isArray(F.syncFrom)?F.syncFrom:[];
+  const sel=(i,cur)=>`<select onchange="syncSetAt(${i},this.value)">
+      ${i>0?'<option value="">— remove —</option>':'<option value="">— pick one —</option>'}
+      ${opts.filter(o=>o.ref===cur||!list.includes(o.ref)).map(o=>{ const a=acctAvail(o.ref); return `<option value="${o.ref}" ${o.ref===cur?"selected":""}>${esc(o.label)} · ${fmt(a?a.avail:0)} left</option>`; }).join("")}
+    </select>`;
+  const src=on?syncSource(F):null;
+  return `<div style="border:1px solid var(--line,#333);border-radius:10px;padding:10px;margin:6px 0">
+    <label style="display:flex;gap:8px;align-items:center;font-weight:600;font-size:13px">
+      <input type="checkbox" ${on?"checked":""} onchange="syncToggle(this.checked)" style="width:18px;height:18px;accent-color:var(--blue)"> Budget follows an account</label>
+    <div class="hint" style="margin-top:4px">${on?"What's left in this budget is what's left in the account. Bank: balance minus its keep-at-least. Card: limit minus debt.":"Turn on to make this budget equal what's in a real account, like a trips account."}</div>
+    ${on?`
+      <label class="fld" style="margin-top:8px"><span>Main account</span>${sel(0,list[0]||"")}</label>
+      ${list.slice(1).map((r,j)=>`<label class="fld"><span>Backup ${j+1} (used when the one above runs out)</span>${sel(j+1,r)}</label>`).join("")}
+      ${list.length&&list.length<opts.length?`<button class="btn ghost" style="width:auto;margin-top:6px" onclick="syncAdd()">+ Add backup</button>`:""}
+      ${src?`<div class="hint" style="margin-top:8px">Now: ${esc(src.name)}${src.backup?" (backup)":""} · <b>${fmt(src.avail)}</b> left. Spending you log here comes out of it.</div>`:""}`:""}
+  </div>`;
+}
+function syncRerender(){
+  const el=document.querySelector("#sheetHost .sheet"), y=el?el.scrollTop:0;
+  renderSheet();
+  const e2=document.querySelector("#sheetHost .sheet"); if(e2) e2.scrollTop=y;
+}
+function syncToggle(on){
+  F.sync=!!on;
+  if(on&&!(Array.isArray(F.syncFrom)&&F.syncFrom.length)) F.syncFrom=F.acct&&acctAvail(F.acct)?[F.acct]:[];
+  syncRerender();
+}
+function syncSetAt(i,v){
+  const l=(Array.isArray(F.syncFrom)?F.syncFrom:[]).slice();
+  if(v) l[i]=v; else l.splice(i,1);
+  F.syncFrom=l.filter((r,j)=>r&&l.indexOf(r)===j);
+  syncRerender();
+}
+function syncAdd(){
+  const l=(Array.isArray(F.syncFrom)?F.syncFrom:[]).slice();
+  const next=syncAcctOpts().find(o=>!l.includes(o.ref)); if(!next) return;
+  l.push(next.ref); F.syncFrom=l; syncRerender();
+}
 function recPanelHTML(){
   const debt=Number(F.debt||0), apr=effectiveApr(F), min=Number(F.minAmt||0);
   const aprFromLink=(Number(F.apr||0)===0 && apr>0);
@@ -599,7 +685,7 @@ function calc(){
   const ccDebt=S.credit.reduce((s,b)=>s+b.debt,0);
   const ccLimit=S.credit.reduce((s,b)=>s+b.limit,0);
   const allVar=[...S.misc,...(S.health||[]),...(S.transport||[])];
-  const miscBudget=allVar.reduce((s,m)=>s+m.budget,0);
+  const miscBudget=budgetSum(allVar);
   const miscSpent=allVar.reduce((s,m)=>s+m.spent,0);
   const miscLeft=Math.max(0,miscBudget-miscSpent);
   const paydayInfo=soonestPayday();
@@ -758,7 +844,7 @@ function collectAlerts(){
     const sections=[["Misc",S.misc],["Health",S.health||[]],["Transportation",S.transport||[]]];
     let totBud=0,totSpent=0;
     sections.forEach(([label,arr])=>{
-      const bud=arr.reduce((s,m)=>s+m.budget,0), sp=arr.reduce((s,m)=>s+m.spent,0);
+      const bud=budgetSum(arr), sp=arr.reduce((s,m)=>s+m.spent,0);
       totBud+=bud; totSpent+=sp;
       if(bud>0&&sp>bud) out.push({key:"ob-"+label,title:"Over budget",body:`${label} spending is over budget (${fmt(sp)} of ${fmt(bud)})`});
     });
@@ -927,8 +1013,11 @@ const carryMonthName=key=>key?new Date(key+"-15T12:00").toLocaleDateString("en-U
 // Close the month for every spending category. Returns how many went over.
 function carryRollover(d,fromKey){
   const ask=[];
+  syncCatBudgets(d);
   CARRY_CATS.forEach(k=>{
     d[k]=(d[k]||[]).map(m=>{
+      // a budget that follows an account never carries: the account balance already shows it
+      if(syncSource(m,d)) return {...m,carries:[],spent:0};
       // finished carries drop off; ones still being spread keep going
       const carries=(m.carries||[]).filter(c=>c.n>0&&c.left>=0.005).map(c=>({...c}));
       const over=c2((m.spent||0)-(m.budget||0));
@@ -942,6 +1031,7 @@ function carryRollover(d,fromKey){
     });
   });
   d.carryAsk=ask;
+  syncCatBudgets(d);
   return ask.length;
 }
 // Re-plan one carry starting with the current month: months=1 puts everything that's
@@ -1688,10 +1778,10 @@ function snapshotData(){
   const c=calc();
   const categories=[];
   SNAP_GROUPS.forEach(([k,label])=>(S[k]||[]).forEach(m=>{
-    const budget=snapR(m.budget), spent=snapR(m.spent);
-    categories.push({group:label,name:String(m.name||""),budget,spent,left:snapR(budget-spent)});
+    const budget=snapR(m.budget), spent=snapR(m.spent), src=syncSource(m);
+    categories.push({group:label,name:String(m.name||""),budget,spent,left:snapR(budget-spent),...(src?{followsAccount:String(src.name||"")}:{})});
   }));
-  const budgeted=snapR(categories.reduce((t,x)=>t+x.budget,0)), spent=snapR(categories.reduce((t,x)=>t+x.spent,0));
+  const budgeted=snapR(categories.reduce((t,x)=>t+(x.followsAccount!==undefined?x.spent:x.budget),0)), spent=snapR(categories.reduce((t,x)=>t+x.spent,0));
   return {
     month:S.monthKey||monthKeyNow(),
     totals:{cash:snapR(c.cashTotal),savings:snapR(c.savingsTotal),spendable:snapR(c.spendCash),
@@ -1858,6 +1948,16 @@ function saveSheet(){
   const key=editing.tab;
   if(F.name!=null) F.name=titleCase(F.name);
   if(F.tag!=null&&F.tag!=="") F.tag=titleCase(F.tag);
+  if(key==="misc"||key==="health"||key==="transport"){
+    F.syncFrom=(Array.isArray(F.syncFrom)?F.syncFrom:[]).filter(r=>acctAvail(r));
+    if(F.sync&&!F.syncFrom.length) F.sync=false;
+    if(F.sync){
+      F.acct=F.syncFrom[0];
+      // overspending isn't carried on a synced budget; the account balance already shows it
+      if((F.carries||[]).length){ F.spent=c2((Number(F.spent)||0)-carryIn(F)); F.carries=[]; }
+      if(editing.item) S.carryAsk=(S.carryAsk||[]).filter(a=>!(a.cat===key&&a.id===F.id));
+    }
+  }
   // Linked records share one balance. Only push this record's balance to the group when you
   // actually changed it here; otherwise it takes the group's balance (so adding "Visa payment"
   // with debt left at 0 no longer wipes the card's real balance).
@@ -1891,7 +1991,7 @@ function saveSheet(){
     }
   }
   persist(); checkAlerts();
-  if((key==="misc"||key==="health"||key==="transport")&&F.budget>0&&F.spent>F.budget){
+  if((key==="misc"||key==="health"||key==="transport")&&!F.sync&&F.budget>0&&F.spent>F.budget){
     render();
     if(maybeOfferCompensate(F)) return;
   }
@@ -2087,22 +2187,24 @@ function renderSheet(){
       body+=fld("Note","f_note","text",F.note,`oninput="fSet('note',this.value)"`);
     }
     if(t==="misc"||t==="transport"){
-      body+=fld("Monthly budget","f_budget","number",F.budget,`oninput="fSetNum('budget',this.value)"`);
+      body+=F.sync&&syncSource(F)?`<div class="hint" style="margin:4px 0 8px">Budget follows ${esc(syncSource(F).name)}, so it isn't typed in here.</div>`:fld("Monthly budget","f_budget","number",F.budget,`oninput="fSetNum('budget',this.value)"`);
       body+=fld("Spent so far","f_spent","number",F.spent,`oninput="fSetNum('spent',this.value)"`);
-      body+=carrySheetHTML();
-      body+=acctPickerHTML();
+      body+=F.sync?"":carrySheetHTML();
+      body+=syncBlockHTML();
+      if(!F.sync) body+=acctPickerHTML();
     }
     if(t==="health"){
-      body+=fld("Monthly budget","f_budget","number",F.budget,`oninput="fSetNum('budget',this.value)"`);
+      body+=F.sync&&syncSource(F)?`<div class="hint" style="margin:4px 0 8px">Budget follows ${esc(syncSource(F).name)}, so it isn't typed in here.</div>`:fld("Monthly budget","f_budget","number",F.budget,`oninput="fSetNum('budget',this.value)"`);
       body+=fld("Spent so far","f_spent","number",F.spent,`oninput="fSetNum('spent',this.value)"`);
-      body+=carrySheetHTML();
+      body+=F.sync?"":carrySheetHTML();
       body+=`<label class="fld" style="min-width:140px"><span>Category</span>
         <select onchange="fSet('cat',this.value)">
           <option value="medical" ${(F.cat||"medical")==="medical"?"selected":""}>Medical</option>
           <option value="dental" ${F.cat==="dental"?"selected":""}>Dental</option>
           <option value="prescription" ${F.cat==="prescription"?"selected":""}>Prescription</option>
         </select></label>`;
-      body+=acctPickerHTML();
+      body+=syncBlockHTML();
+      if(!F.sync) body+=acctPickerHTML();
     }
     if(t!=="annual"&&t!=="misc"){
       body+=fld("Sync key (same key = synced everywhere)","f_link","text",F.link||"",`oninput="fSet('link',this.value)"`);
@@ -3384,7 +3486,7 @@ function maybeOfferCompensate(overCat){
 function compTargets(){
   // every other budgeted category with room to trim
   return [...S.misc,...(S.health||[]),...(S.transport||[])]
-    .filter(m=>m.name!==obComp.overName && m.budget>0)
+    .filter(m=>m.name!==obComp.overName && m.budget>0 && !syncSource(m))
     .map(m=>{
       const sec=S.misc.includes(m)?"misc":(S.health||[]).includes(m)?"health":"transport";
       return {...m,sec,room:Math.max(0,m.budget-m.spent)};
@@ -3505,7 +3607,7 @@ function rebalanceApply(priority){
   const income=c.monthNetMin;             // plan against the lean month
   const changes=[];
   const variable=()=>[...S.misc,...(S.health||[]),...(S.transport||[])];
-  const varTotal=()=>variable().reduce((s,m)=>s+m.budget,0);
+  const varTotal=()=>budgetSum(variable());
   const billTotal=()=>S.monthly.reduce((s,b)=>s+payAmt(b),0);
   let gap=income-(billTotal()+varTotal());  // negative = short
 
@@ -3531,7 +3633,7 @@ function rebalanceApply(priority){
       const ratio=(tot-need)/tot;
       ["misc","health","transport"].forEach(k=>{
         S[k]=(S[k]||[]).map(m=>{
-          if(m.budget<=0) return m;
+          if(m.budget<=0||syncSource(m)) return m;
           const nv=Math.max(0,Math.round(m.budget*ratio*100)/100);
           if(Math.abs(nv-m.budget)>0.005) changes.push(`${m.name} budget ${fmt(m.budget)} → ${fmt(nv)}`);
           return {...m,budget:nv};
@@ -3892,7 +3994,9 @@ function expenseEntry(cat,id){
   const isBudgetItem=(cat==="misc"||cat==="health"||cat==="transport");
   if(isBudgetItem){
     const item=(S[cat]||[]).find(x=>x.id===id);
-    if(item&&item.acct&&acctName(item.acct)) F.payFrom=item.acct;
+    const src=syncSource(item);
+    if(src) F.payFrom=src.ref;
+    else if(item&&item.acct&&acctName(item.acct)) F.payFrom=item.acct;
   }
   const payFromHTML=isBudgetItem?`
         <label class="fld" style="margin-bottom:10px"><span>Paid from${F.payFrom?" (assigned)":" (optional)"}</span>
@@ -3960,7 +4064,7 @@ function saveExpense(){
   // if this expense pushed a budget category over, optionally offer to rebalance
   if(cat==="misc"||cat==="health"||cat==="transport"){
     const item=(S[cat]||[]).find(x=>x.id===id);
-    if(item&&item.budget>0&&item.spent>item.budget){
+    if(item&&!syncSource(item)&&item.budget>0&&item.spent>item.budget){
       render();
       if(maybeOfferCompensate(item)) return;
     }
@@ -5206,14 +5310,14 @@ function budgetTab(c){
     const pct=m.budget?(m.spent/m.budget)*100:0;
     return `<div style="margin-bottom:12px;cursor:pointer" onclick="openEdit('${key}',${m.id})">
       <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-        <span style="font-weight:600;font-size:13px">${esc(m.name)}${m.cat?` <span class="chip">${esc(titleCase(m.cat))}</span>`:""}${m.acct&&acctName(m.acct)?` <span class="chip b">${esc(acctName(m.acct))}</span>`:""}</span>
+        <span style="font-weight:600;font-size:13px">${esc(m.name)}${m.cat?` <span class="chip">${esc(titleCase(m.cat))}</span>`:""}${!syncSource(m)&&m.acct&&acctName(m.acct)?` <span class="chip b">${esc(acctName(m.acct))}</span>`:""}${syncSource(m)?` <span class="chip b">⟲ ${esc(syncSource(m).name)}</span>`:""}</span>
         <span class="mono ${pct>100?"r":"d"}" style="font-size:12px">${fmt(m.spent)} / ${fmt(m.budget)}</span>
-      </div>${bar(pct,pct>100?"var(--red)":pct>75?"var(--amber)":"var(--green)")}${vsLastHTML(key,m)}${carryIn(m)>0?`<div class="hint" style="margin-top:3px">Includes ${fmt(carryIn(m))} carried from earlier overspending</div>`:""}</div>`;
+      </div>${bar(pct,pct>100?"var(--red)":pct>75?"var(--amber)":"var(--green)")}${syncLineHTML(m)}${vsLastHTML(key,m)}${carryIn(m)>0?`<div class="hint" style="margin-top:3px">Includes ${fmt(carryIn(m))} carried from earlier overspending</div>`:""}</div>`;
   };
   const misc=S.misc.map(m=>catRow('misc',m)).join("");
   const health=(S.health||[]).map(m=>catRow('health',m)).join("");
   const transport=(S.transport||[]).map(m=>catRow('transport',m)).join("");
-  const sumSpent=arr=>arr.reduce((s,m)=>s+m.spent,0), sumBud=arr=>arr.reduce((s,m)=>s+m.budget,0);
+  const sumSpent=arr=>arr.reduce((s,m)=>s+m.spent,0), sumBud=arr=>budgetSum(arr);
   const log=S.log.slice(0,15).map(e=>`
     <div class="logrow">
       <span class="mono d" style="flex-shrink:0">${new Date(e.ts).toLocaleDateString("en-US",{month:"numeric",day:"numeric"})}</span>
@@ -5488,6 +5592,7 @@ function accountsTab(c){
 const TABS=[["budget","Budget"],["monthly","Monthly"],["annual","Annual"],["debt","Debt"],["invest","Investments"],["accounts","Accounts"]];
 function render(keepScroll){
   const y=keepScroll?window.scrollY:null;
+  syncCatBudgets(S);
   const c=calc();
   let content="";
   if(tab==="budget") content=budgetTab(c);
