@@ -253,6 +253,14 @@ public class AppReadService extends AccessibilityService {
             bg.setCornerRadius(dp(14));
             bg.setStroke(dp(1), 0xFF3FB27F);
             box.setBackground(bg);
+            // which Ledger account this read is for, so several accounts in one app can be told apart
+            TextView head = new TextView(this);
+            head.setTextColor(0xFF3FB27F);
+            head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            head.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            head.setMaxWidth(dp(260));
+            head.setText("Reading: " + (p.name == null || p.name.isEmpty() ? "this account" : p.name));
+            box.addView(head);
             TextView t = new TextView(this);
             t.setTextColor(0xFFFFFFFF);
             t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -299,10 +307,14 @@ public class AppReadService extends AccessibilityService {
         if (bubbleText == null) return;
         if (msg == null) {
             msg = p.stepIdx < p.steps.size()
-                    ? "Ledger is going to your balance in " + p.appLabel + "\u2026"
-                    : "Ledger: go to your balance in " + p.appLabel + ", then tap Read now.";
+                    ? "Ledger is going to " + who(p) + " balance in " + p.appLabel + "\u2026"
+                    : "Go to " + who(p) + " balance in " + p.appLabel + ", then tap Read now.";
         }
         bubbleText.setText(msg);
+    }
+
+    private static String who(Pending p) {
+        return p.name == null || p.name.isEmpty() ? "the" : p.name + "'s";
     }
 
     private void hideBubble() {
