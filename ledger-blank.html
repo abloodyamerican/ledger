@@ -4431,29 +4431,97 @@ function autoTurnOff(){
   closeSheet();
   window.Android.bankForget(autoKey(t,it.id));
 }
-function autoRunAll(){
+// ---------- Update all: sites first, then each app, one after another ----------
+// The queue is kept in its own small storage key (account keys only, never balances or logins),
+// so it carries on if Android restarts Ledger while another app is open.
+const AUTOQ_KEY=KEY+"-autoq";
+function autoQGet(){ try{ const o=JSON.parse(localStorage.getItem(AUTOQ_KEY)||"null"); if(isObj(o)&&Array.isArray(o.steps)&&Date.now()-(o.at||0)<45*60*1000) return o; }catch(e){} return null; }
+function autoQSet(o){ try{ if(o){ o.at=Date.now(); localStorage.setItem(AUTOQ_KEY,JSON.stringify(o)); } else localStorage.removeItem(AUTOQ_KEY); }catch(e){} }
+function autoFind(key){ const i=key.indexOf(":"), k=key.slice(0,i), id=Number(key.slice(i+1)); return (S[k]||[]).find(y=>y.id===id); }
+function autoQStart(steps){ steps=steps.filter(Boolean); if(!steps.length) return; closeSheet(); autoQSet({steps,notes:[]}); autoQNext(); }
+function autoQNext(){
+  const q=autoQGet(); if(!q) return;
+  const st=q.steps.shift(); autoQSet(q);
+  if(!st){ autoQSet(null); return; }
+  if(st.t==="run"){ window.Android.bankRun(JSON.stringify(st.items)); return; }
+  if(st.t==="setup"){ if(typeof window.Android.bankSetupItems==="function") window.Android.bankSetupItems(JSON.stringify([st.item])); else window.Android.bankSetup(st.item.key,st.item.url,st.item.name); return; }
+  const x=autoFind(st.key); if(!x){ autoQNext(); return; }
+  if(st.t==="appOn") window.Android.appTurnOn(st.key,x.url||"",x.name||"");
+  else window.Android.appRun(st.key,x.url||"",x.name||"");
+}
+function autoQStepName(st){ if(!st) return ""; if(st.t==="run") return st.items.length+" site account"+(st.items.length>1?"s":""); if(st.t==="setup") return st.item.name||"the next account"; const x=autoFind(st.key); return x?x.name:"the next account"; }
+// a result came back while Update all is going: keep its line and start the next account
+function autoQAfter(parts,stopped){
+  const q=autoQGet(); if(!q) return false;
+  if(parts.length) q.notes.push(parts.join(". "));
+  if(stopped||!q.steps.length){
+    const left=q.steps.length; autoQSet(null);
+    banner=q.notes.join(". ")+(stopped&&left?`${q.notes.length?". ":""}Stopped, ${left} not updated.`:"");
+    return true;
+  }
+  banner=(q.notes.length?q.notes.join(". ")+". ":"")+`Next: ${autoQStepName(q.steps[0])}…`;
+  autoQSet(q);
+  setTimeout(autoQNext,1500);
+  return true;
+}
+function autoAppOnKeys(ast){
+  ast=ast||appStatusAll(); const out=[];
+  Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{ const key=autoKey(k,x.id); if(autoEligible(k,x)&&linkKind(k,x,ast)==="app"&&ast[key]&&ast[key].on) out.push(key); }));
+  return out;
+}
+function autoSiteRunList(){
   // accounts on the same site next to each other, so one sign-in covers them all
   const list=autoOnList().map((o,i)=>({o,i,s:autoSite(o.url)}));
   const first={}; list.forEach(x=>{ if(!(x.s in first)) first[x.s]=x.i; });
   list.sort((a,b)=>first[a.s]-first[b.s]||a.i-b.i);
-  if(!list.length) return;
-  closeSheet();
-  window.Android.bankRun(JSON.stringify(list.map(x=>x.o)));
+  return list.map(x=>x.o);
+}
+function autoRunAll(){
+  const sites=autoSiteRunList(), apps=autoAppOnKeys();
+  autoQStart([sites.length?{t:"run",items:sites}:null,...apps.map(key=>({t:"app",key}))]);
+}
+// accounts with a link that aren't turned on yet
+function autoOffList(){
+  const st=autoStatus(), ast=appStatusAll(), out=[];
+  Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{
+    if(!autoEligible(k,x)) return;
+    const key=autoKey(k,x.id);
+    if(linkKind(k,x,ast)==="app"){ if(!(ast[key]&&ast[key].on)) out.push({k,x,key,app:true,where:linkInfo(x.url).label||"its app"}); }
+    else if(!st[key]) out.push({k,x,key,app:false,where:autoSite(x.url)});
+  }));
+  return out;
+}
+function openAutoSetupList(){
+  const off=autoOffList();
+  F={autoPick:{}}; off.forEach(o=>F.autoPick[o.key]=true);
+  document.getElementById("sheetHost").innerHTML=`
+    <div class="overlay center" onclick="if(event.target===this)closeSheet()">
+      <div class="sheet centered">
+        <h3>Turn on auto update</h3>
+        <div class="hint" style="margin-bottom:8px">Ledger sets these up one at a time. Each site asks for its login once (accounts on the same site share it) and you tap the balance once. Each app opens so you can pick its balance. Untick any you don't want.</div>
+        ${off.map(o=>`<label class="ubrow" style="gap:10px;cursor:pointer"><input type="checkbox" checked style="width:auto" onchange="F.autoPick['${o.key}']=this.checked">
+          <div class="name" style="flex:1;min-width:0">${esc(o.x.name||"Untitled")}</div><div class="hint">${o.app?"📱 ":""}${esc(o.where)}</div></label>`).join("")||'<div class="empty">Every account with a link is on.</div>'}
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
+          <button class="btn ghost" style="width:auto" onclick="openUpdateBalances()">Back</button>
+          <button class="btn" style="width:auto" onclick="autoSetupPicked()">Turn on</button>
+        </div>
+      </div>
+    </div>`;
+}
+function autoSetupPicked(){
+  const pick=(F&&F.autoPick)||{}, off=autoOffList().filter(o=>pick[o.key]);
+  // sites first (same site together, so the second one reuses the first one's login), then apps
+  const sites=off.filter(o=>!o.app).sort((a,b)=>a.where<b.where?-1:a.where>b.where?1:0), apps=off.filter(o=>o.app);
+  autoQStart([...sites.map(o=>({t:"setup",item:autoItem(o.k,o.x)})),...apps.map(o=>({t:"appOn",key:o.key}))]);
 }
 function autoUBHTML(){
   if(!hasAuto()) return "";
-  const st=autoStatus(), on=autoOnList(st), ast=appStatusAll(), apps=[];
-  let off=0; Object.keys(AUTO_KINDS).forEach(k=>(S[k]||[]).forEach(x=>{
-    if(!autoEligible(k,x)) return;
-    const key=autoKey(k,x.id);
-    if(linkKind(k,x,ast)==="app"){ if(ast[key]&&ast[key].on) apps.push({key,name:x.name}); else off++; }
-    else if(!st[key]) off++;
-  }));
-  const appBtns=apps.length?`<div class="hint" style="margin-bottom:4px">From their apps, one at a time:</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px">${apps.map(a=>`<button class="btn ghost" style="width:auto;padding:6px 10px;font-size:12px" onclick="appRunKey('${a.key}')">📱 ${esc(a.name||"Account")}</button>`).join("")}</div>`:"";
-  if(!on.length&&apps.length) return appBtns+(off?`<div class="hint" style="margin-bottom:6px">${off} more with a link can auto update. Open one and tap Turn on.</div>`:"");
-  if(on.length) return appBtns+`<button class="btn" style="width:100%;margin:4px 0 8px" onclick="autoRunAll()">⚡ Auto update ${on.length} account${on.length>1?"s":""} from their sites</button>
-    ${off?`<div class="hint" style="margin-bottom:6px">${off} more with a link can auto update. Open one and tap Turn on.</div>`:""}`;
-  return off?`<div class="hint" style="margin-bottom:8px">⚡ ${off} account${off>1?"s have":" has"} a site or app link. Open one and tap Turn on to have Ledger read its balance for you.</div>`:"";
+  const ast=appStatusAll(), sites=autoOnList(), apps=autoAppOnKeys(ast), off=autoOffList().length, total=sites.length+apps.length;
+  const appBtns=apps.length?`<div class="hint" style="margin-bottom:4px">Or read one app now:</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px">${apps.map(key=>{ const x=autoFind(key); return `<button class="btn ghost" style="width:auto;padding:6px 10px;font-size:12px" onclick="appRunKey('${key}')">📱 ${esc((x&&x.name)||"Account")}</button>`; }).join("")}</div>`:"";
+  const runBtn=total?`<button class="btn" style="width:100%;margin:4px 0 4px" onclick="autoRunAll()">⚡ Update all ${total} account${total>1?"s":""}</button>
+    <div class="hint" style="margin-bottom:8px">${sites.length?`${sites.length} from their sites`:""}${sites.length&&apps.length?", then ":""}${apps.length?`${apps.length} from their apps, one at a time`:""}. Each one waits for you to say the amount is right.</div>`:"";
+  const offBtn=off?`<button class="btn ghost" style="width:100%;margin:0 0 8px" onclick="openAutoSetupList()">Turn on ${off} more with a link</button>`:"";
+  return runBtn+offBtn+appBtns;
 }
 function autoChip(st,k,x){ const a=hasAppRead()?appStatusAll()[autoKey(k,x.id)]:null; return st[autoKey(k,x.id)]||(a&&a.on)?'<span class="chip" title="Auto update on">⚡</span>':""; }
 // The auto update screen closed: apply the balances it read (one undo step for all of them)
@@ -4487,7 +4555,8 @@ window.ledgerBankResult=function(o){
     const parts=[];
     if(ch.length) parts.push((o&&o.mode==="app"?"Updated from the app: ":"Updated from the site: ")+ch.map(c=>`${c.name} ${fmt(c.v)}`+(Math.abs(c.v-c.old)>0.004?"":" (no change)")).join(", "));
     if(bad.length) parts.push((ch.length?"Not updated: ":"")+bad.join("; "));
-    if(parts.length) banner=parts.join(". ");
+    const stopped=res.some(r=>r&&(r.stopped||r.msg==="Stopped"));
+    if(!autoQAfter(parts,stopped)&&parts.length) banner=parts.join(". ");
     render();
     if(moved.length) undoToast(`Updated ${moved.length} balance${moved.length>1?"s":""}`);
   }catch(e){}

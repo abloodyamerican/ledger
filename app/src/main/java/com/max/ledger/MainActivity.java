@@ -548,9 +548,11 @@ public class MainActivity extends Activity {
             if (p != null) {
                 if (SystemClock.elapsedRealtime() - p.at < 3000) return;
                 AppReadService.cancel();
-                appDeliver(appFail(p.key, AppReadService.running()
+                AppReadService.Result f = appFail(p.key, AppReadService.running()
                         ? "You came back to Ledger before the balance was read."
-                        : "Ledger balance reader isn't running. In Accessibility settings, turn it off and on again, then tap Update now."));
+                        : "Ledger balance reader isn't running. In Accessibility settings, turn it off and on again, then tap Update now.");
+                f.stopped = true;
+                appDeliver(f);
                 return;
             }
             String[] after = appAfterEnable;
@@ -660,6 +662,7 @@ public class MainActivity extends Activity {
         try {
             JSONObject o = new JSONObject().put("key", r.key).put("ok", r.ok);
             if (r.ok) o.put("amount", r.amount); else o.put("msg", r.msg);
+            if (r.stopped) o.put("stopped", true);
             json = new JSONObject().put("mode", "app").put("results", new JSONArray().put(o)).toString();
         } catch (Exception e) { return; }
         if (pageReady) bankReply(json); else pendingBankResult = json;

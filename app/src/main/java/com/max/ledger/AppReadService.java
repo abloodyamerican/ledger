@@ -93,6 +93,7 @@ public class AppReadService extends AccessibilityService {
     static final class Result {
         String key = "", name = "", appLabel = "", amount = "", msg = "", url = "";
         boolean ok, confirm, slow;
+        boolean stopped;      // you left before it was read: Update all stops too
         String steps;         // JSON path to the balance to keep, or null to forget it
         List<Cand> cands = new ArrayList<>();
     }
