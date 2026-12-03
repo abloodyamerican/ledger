@@ -562,7 +562,37 @@ public class MainActivity extends Activity {
             return;
         }
         if (r.confirm) { appAskPick(r); return; }
+        if (r.ok) { appConfirm(r); return; }
         appDeliver(r);
+    }
+
+    /** Read from the saved spot: nothing is saved until you say it's right. */
+    private void appConfirm(final AppReadService.Result r) {
+        final boolean canPick = r.cands != null && !r.cands.isEmpty();
+        final List<String> rows = new ArrayList<>();
+        rows.add("✓  Use " + money(r.amount));
+        if (canPick) rows.add("✗  Wrong: let me pick the right one");
+        rows.add("↻  Wrong: open " + r.appLabel + " and read again");
+        rows.add("Skip");
+        final boolean[] done = {false};
+        appDialog = new AlertDialog.Builder(this)
+                .setTitle(r.name + ": " + money(r.amount) + "?")
+                .setItems(rows.toArray(new String[0]), (d, w) -> {
+                    done[0] = true;
+                    String row = rows.get(w);
+                    if (w == 0) appDeliver(r);
+                    else if (row.startsWith("✗")) { r.ok = false; r.confirm = true; appAskPick(r); }
+                    else if (row.startsWith("↻")) appStart(r.key, r.url, r.name, true, true);
+                    else appDeliver(appFail(r.key, "Skipped"));
+                })
+                .setOnDismissListener(d -> { if (!done[0]) appDeliver(appFail(r.key, "Skipped")); })
+                .show();
+    }
+
+    private static String money(String plain) {
+        double v;
+        try { v = Double.parseDouble(plain); } catch (Exception e) { return plain; }
+        return (v < 0 ? "-$" : "$") + String.format(Locale.US, "%,.2f", Math.abs(v));
     }
 
     /** First read of an app (or its saved spot changed): you pick which amount is the balance. */

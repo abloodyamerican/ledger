@@ -1058,7 +1058,7 @@ public class BankSyncActivity extends Activity {
     private void onFound(JSONObject f, String url) {
         final double v = f.optDouble("v");
         boolean known = acct.optJSONObject("anchor") != null || acct.optBoolean("l4ok");
-        if (known) { success(v, false); return; }
+        if (known) { confirmFound(v); return; }
         final JSONObject anchor = f.optJSONObject("anchor");
         paused = true;
         ui.removeCallbacks(tick);
@@ -1077,14 +1077,60 @@ public class BankSyncActivity extends Activity {
                     paused = false;
                     success(v, true);
                 })
-                .setNegativeButton("No, I'll tap it", (d, w) -> {
-                    paused = false;
-                    forceTeach = true;
-                    setTeach(true);
-                    ui.postDelayed(tick, TICK_MS);
+                .setNegativeButton("No, I'll tap it", (d, w) -> tapInstead())
+                .setNeutralButton("Skip", (d, w) -> skipThis())
+                .setCancelable(false)
+                .show();
+    }
+
+    /** Read from the saved spot. Nothing is saved until you say it's right, and the next account waits. */
+    private void confirmFound(final double v) {
+        paused = true;
+        ui.removeCallbacks(tick);
+        if (teachMode) setTeach(false);
+        String shown = money(("cash".equals(kind) || "invest".equals(kind)) ? v : Math.abs(v));
+        String[] rows = {
+                "✓  Use " + shown,
+                "✗  Wrong: I'll tap the right one",
+                "↻  Wrong: wait and read again",
+                "Skip " + name
+        };
+        status("Found " + shown + ". Is that right?");
+        new AlertDialog.Builder(this)
+                .setTitle(name + ": " + shown + "?")
+                .setItems(rows, (d, w) -> {
+                    if (w == 0) { paused = false; success(v, false); }
+                    else if (w == 1) tapInstead();
+                    else if (w == 2) readAgain();
+                    else skipThis();
                 })
                 .setCancelable(false)
                 .show();
+    }
+
+    private void tapInstead() {
+        paused = false;
+        forceTeach = true;
+        setTeach(true);
+        status("Tap " + name + "'s balance on the page. Ledger reads that spot from now on.");
+        ui.removeCallbacks(tick);
+        ui.postDelayed(tick, TICK_MS);
+    }
+
+    /** The page may not have finished loading: give it a few seconds, then read once more. */
+    private void readAgain() {
+        paused = false;
+        status("Waiting for the page to finish, then reading " + name + " again…");
+        ui.removeCallbacks(tick);
+        ui.postDelayed(tick, 4000);
+    }
+
+    private void skipThis() {
+        paused = false;
+        if (teachMode) setTeach(false);
+        put(key, false, 0, "Skipped", false);
+        prevOkHost = acct.optString("host"); // still signed in: the next account on this site reads the same page
+        next();
     }
 
     private void clickSignin() {
@@ -1144,6 +1190,7 @@ public class BankSyncActivity extends Activity {
                     success(v, true);
                 })
                 .setNegativeButton("Pick again", (d, w) -> { paused = false; ui.postDelayed(tick, TICK_MS); })
+                .setNeutralButton("Skip", (d, w) -> skipThis())
                 .setCancelable(false)
                 .show();
     }
