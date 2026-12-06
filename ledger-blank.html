@@ -1034,7 +1034,7 @@ function carryRollover(d,fromKey){
   CARRY_CATS.forEach(k=>{
     d[k]=(d[k]||[]).map(m=>{
       // a budget that follows an account never carries: the account balance already shows it
-      if(syncSource(m,d)) return {...m,carries:[],spent:0};
+      if(syncSource(m,d)){ const o={...m,carries:[],spent:0}; delete o.nextBudget; return o; }
       // finished carries drop off; ones still being spread keep going
       const carries=(m.carries||[]).filter(c=>c.n>0&&c.left>=0.005).map(c=>({...c}));
       const over=c2((m.spent||0)-(m.budget||0));
@@ -1044,7 +1044,11 @@ function carryRollover(d,fromKey){
         ask.push({cat:k,id:m.id,cid:c.id});
       }
       carries.forEach(carryCharge);
-      return {...m,carries,spent:c2(carries.reduce((s,c)=>s+c.cur,0))};
+      const out={...m,carries,spent:c2(carries.reduce((s,c)=>s+c.cur,0))};
+      // a budget planned for next month takes over now
+      if(typeof m.nextBudget==="number"&&isFinite(m.nextBudget)) out.budget=Math.max(0,c2(m.nextBudget));
+      delete out.nextBudget;
+      return out;
     });
   });
   d.carryAsk=ask;
@@ -3594,7 +3598,8 @@ function maybeOfferCompensate(overCat){
         <div style="font-size:13px;line-height:1.5;margin-bottom:14px"><b>${esc(overCat.name)}</b> is over by <b class="r">${fmt(over)}</b>. Want to lower another budget to make up for it?</div>
         <div style="display:flex;gap:10px;justify-content:flex-end">
           <button class="btn ghost" style="width:auto" onclick="closeSheet()">No thanks</button>
-          <button class="btn" style="width:auto" onclick="compensatePick()">Yes, rebalance</button>
+          <button class="btn ghost" style="width:auto" onclick="compensatePick()">I'll pick</button>
+          <button class="btn" style="width:auto" onclick="openRebalance()">Show cuts</button>
         </div>
       </div>
     </div>`;
@@ -3699,98 +3704,352 @@ function revertCompensate(){
   try{ const r=JSON.parse(obComp.snapshot); delete r.__undo; S=migrate(r); persist(); }catch(e){}
   obComp=null; closeSheet(); render(); banner="Budget changes discarded"; render();
 }
-// ---------- rebalance ----------
-function openRebalance(){
-  const c=calc();
-  if(!c.monthNetMin){ alert("Add a job with rates so the app knows your income before rebalancing."); return; }
+// ---------- spending history & next month's plan ----------
+// Real spending for a category in each closed month: what was spent minus overspending
+// carried in from an earlier month (that money was already counted when it was spent).
+// Months before the category existed are left out, not counted as $0.
+function catHist(key,m,max){
+  const live=liveCycleKey();
+  return (S.history||[]).filter(h=>isObj(h)&&typeof h.key==="string"&&h.key<live).slice(-(max||6)).map(h=>{
+    const c=(h.cats||[]).find(x=>x.k===key&&(x.id===m.id||x.n===m.name));
+    return c?{key:h.key,s:Math.max(0,c2((Number(c.s)||0)-(Number(c.ci)||0))),b:c2(c.b)}:null;
+  }).filter(Boolean);
+}
+const up5=v=>v<=0.004?0:Math.ceil(c2(v)/5)*5;
+const shortMon=k=>monthNameOf(k,{month:"short"});
+// What a category's budget should be, from how it was really used.
+//  regular:    spent on in 2+ of the last 3 months -> the 3-month average (never less than
+//              what's already spent this month), rounded up to $5
+//  occasional: comes up now and then (a doctor bill) -> everything spent over the months
+//              looked at, divided by at least 3 months, to set aside a bit every month
+//  idle:       nothing spent in 3+ months -> kept as is, but Rebalance trims it first
+function suggestBudget(key,m){
+  const src=syncSource(m); if(src) return {sync:true,why:`Follows ${src.name}, so its budget is whatever that account has.`};
+  const hist=catHist(key,m,6);
+  const now=Math.max(0,c2((Number(m.spent)||0)-carryIn(m)));
+  const cur=c2(m.budget);
+  const recent=hist.slice(-3);
+  const used=recent.filter(h=>h.s>=1).length+(now>=1?1:0);
+  const list=a=>a.map(h=>`${shortMon(h.key)} ${fmt(h.s)}`).join(", ");
+  if(!hist.length){
+    if(now<1) return {amt:cur,kind:"new",typ:null,why:"No past months yet, so your budget stays."};
+    const a=Math.max(cur,up5(now));
+    return {amt:a,kind:"new",typ:now,why:`No past months yet. ${fmt(now)} spent so far this month${a>cur?", so the budget should be at least that":""}.`};
+  }
+  if(used>=2&&recent.some(h=>h.s>=1)){
+    const avg=c2(recent.reduce((s,h)=>s+h.s,0)/recent.length);
+    const a=up5(Math.max(avg,now));
+    return {amt:a,kind:"regular",typ:avg,avg,why:now>avg
+      ?`Usually ${fmt(avg)} (${list(recent)}), but ${fmt(now)} is already spent this month.`
+      :`You spend here most months: ${list(recent)}. That averages ${fmt(avg)}.`};
+  }
+  const tot=c2(hist.reduce((s,h)=>s+h.s,0)+now);
+  if(tot>=1){
+    const months=Math.max(3,hist.length+1);
+    const per=c2(tot/months);
+    const hits=[...hist.filter(h=>h.s>=1).map(h=>`${shortMon(h.key)} ${fmt(h.s)}`),...(now>=1?[`this month ${fmt(now)}`]:[])].join(", ");
+    return {amt:up5(per),kind:"occasional",typ:per,
+      why:`Comes up now and then (${hits}). ${fmt(tot)} over ${months} months is ${fmt(per)} a month to set aside.`};
+  }
+  if(hist.length>=3&&cur>0) return {amt:cur,kind:"idle",typ:0,why:`Nothing spent in ${hist.length} months. Kept as is, but Rebalance trims it first when money is short.`};
+  return {amt:cur,kind:"none",typ:hist.length?0:null,why:"Nothing spent yet, so your budget stays."};
+}
+// what next month's share of carried-over overspending will be
+function nextCarry(m){ return c2((m.carries||[]).filter(c=>c.n>0&&c.left>=0.005).reduce((s,c)=>s+(c.n===1?c.left:c2(c.left/c.n)),0)); }
+const catRef=(k,m)=>k+":"+m.id;
+function allCatsWithKey(){ const out=[]; CARRY_CATS.forEach(k=>(S[k]||[]).forEach(m=>out.push({k,m}))); return out; }
+const findCat=(k,id)=>(S[k]||[]).find(x=>x.id===id);
+
+let planUI=null;
+function openPlanNext(){
+  const rows=allCatsWithKey().map(({k,m})=>{
+    const s=suggestBudget(k,m);
+    return {k,id:m.id,s,amt:s.sync?null:s.amt,on:!s.sync&&Math.abs((s.amt||0)-c2(m.budget))>=0.5};
+  });
+  planUI={when:(cycleAhead()||new Date().getDate()<=7)?"now":"next",rows};
+  renderPlan();
+}
+function planTotalsHTML(){
+  const u=planUI, c=calc();
+  const bills=c2(S.monthly.reduce((s,b)=>s+payAmt(b),0));
+  let cats=0;
+  u.rows.forEach(r=>{ const m=findCat(r.k,r.id); if(!m) return;
+    cats+=r.s.sync?(Number(m.spent)||0):(r.on?Math.max(0,Number(r.amt)||0):(Number(m.budget)||0)); });
+  cats=c2(cats);
+  const inc=c2(c.monthNetMin);
+  if(!inc) return `<div class="hint">Spending budgets would total <b>${fmt(cats)}</b>. Add a job with rates to see this against your take-home.</div>`;
+  const left=c2(inc-bills-cats);
+  return `<div class="mono" style="font-size:12px;line-height:1.7">
+      <div style="display:flex;justify-content:space-between"><span>Take-home (lean month)</span><span>${fmt(inc)}</span></div>
+      <div style="display:flex;justify-content:space-between"><span>− Bills</span><span>${fmt(bills)}</span></div>
+      <div style="display:flex;justify-content:space-between"><span>− Spending budgets</span><span>${fmt(cats)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-weight:700;border-top:1px solid var(--line)"><span>${left<0?"Short":"Left over"}</span><span class="${left<0?"r":"g"}">${fmt(Math.abs(left))}</span></div>
+    </div>${left<0?`<div class="hint" style="margin-top:4px">That plan spends more than you take home. Lower some amounts, or apply it and use Rebalance to find cuts.</div>`:""}`;
+}
+function renderPlan(){
+  const u=planUI; if(!u) return;
+  const nextName=cycleStart(1).toLocaleDateString("en-US",{month:"long"}), nowName=cycleStart(0).toLocaleDateString("en-US",{month:"long"});
+  const rowHTML=(r,i)=>{
+    const m=findCat(r.k,r.id); if(!m) return "";
+    const head=`<span style="font-weight:600;font-size:14px">${esc(m.name)} <span class="d" style="font-weight:400;font-size:11px">${esc(CAT_LABEL[r.k]||r.k)}</span></span>`;
+    if(r.s.sync) return `<div style="padding:9px 0;border-bottom:1px solid var(--line)">${head}<div class="hint">${esc(r.s.why)}</div></div>`;
+    const carry=nextCarry(m);
+    return `<div style="padding:9px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1">
+          <input type="checkbox" ${r.on?"checked":""} onchange="planOn(${i},this.checked)" style="width:18px;height:18px;accent-color:var(--blue)">${head}</label>
+        <input type="number" inputmode="decimal" step="1" min="0" value="${r.amt}" oninput="planAmt(${i},this.value)" style="width:90px;text-align:right">
+      </div>
+      <div class="hint">Now ${fmt(m.budget)} · suggested ${fmt(r.s.amt)}. ${esc(r.s.why)}</div>
+      ${u.when==="now"&&r.on&&r.amt<c2(m.spent)-0.005?`<div class="hint r">That's below the ${fmt(m.spent)} already spent this month.</div>`:""}
+      ${carry>0&&u.when==="next"?`<div class="hint">Plus ${fmt(carry)} of earlier overspending still counts against it next month.</div>`:""}
+    </div>`;
+  };
   document.getElementById("sheetHost").innerHTML=`
-    <div class="overlay center" onclick="if(event.target===this)closeSheet()">
-      <div class="menu" style="padding:16px">
-        <div style="font-weight:700;font-size:15px;margin-bottom:6px">Rebalance my budget</div>
-        <div class="hint" style="margin-bottom:12px">The app will adjust your bill payments and category budgets to fit your income. A backup is taken first, so you can undo.</div>
-        <div class="sec" style="margin-top:0">What matters most right now?</div>
-        <button onclick="rebalanceApply('debt')">💳 &nbsp;Pay off debt faster</button>
-        <button onclick="rebalanceApply('cash')">💵 &nbsp;Free up spending cash</button>
-        <button onclick="rebalanceApply('savings')">🏦 &nbsp;Build up savings</button>
-        <button class="d" onclick="closeSheet()">Cancel</button>
+    <div class="overlay center">
+      <div class="menu" style="padding:16px;max-height:86vh;overflow-y:auto">
+        <div style="font-weight:700;font-size:15px;margin-bottom:6px">Plan your budget</div>
+        <div class="hint" style="margin-bottom:8px">Suggestions come from what you actually spent in past months. Overspending carried in from an earlier month isn't counted twice. Ticked rows get the amount in the box; edit any of them.</div>
+        <div style="display:flex;gap:8px;margin:6px 0 10px">
+          <button class="cbtn ${u.when==="now"?"on":""}" style="flex:1" onclick="planWhen('now')">Use now (${esc(nowName)})</button>
+          <button class="cbtn ${u.when==="next"?"on":""}" style="flex:1" onclick="planWhen('next')">From ${esc(nextName)}</button>
+        </div>
+        ${u.rows.map(rowHTML).join("")||'<div class="hint">No spending categories yet.</div>'}
+        <div style="margin-top:12px" id="planTot">${planTotalsHTML()}</div>
+        <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px">
+          <button class="btn ghost" style="width:auto" onclick="planUI=null;closeSheet()">Cancel</button>
+          <button class="btn green" style="width:auto" onclick="planApply()">Apply</button>
+        </div>
       </div>
     </div>`;
 }
-function rebalanceApply(priority){
+function planWhen(w){ if(planUI){ planUI.when=w==="next"?"next":"now"; renderPlan(); } }
+function planOn(i,on){ const r=planUI&&planUI.rows[i]; if(!r) return; r.on=!!on; const t=document.getElementById("planTot"); if(t) t.innerHTML=planTotalsHTML(); }
+function planAmt(i,v){
+  const r=planUI&&planUI.rows[i]; if(!r) return;
+  r.amt=Math.max(0,c2(parseFloat(v)||0)); r.on=true;
+  const t=document.getElementById("planTot"); if(t) t.innerHTML=planTotalsHTML();
+  const box=document.querySelectorAll('#sheetHost input[type=checkbox]')[planUI.rows.slice(0,i).filter(x=>!x.s.sync).length];
+  if(box) box.checked=true;
+}
+function planApply(){
+  const u=planUI; if(!u) return;
+  checkpoint();
+  let n=0;
+  u.rows.forEach(r=>{
+    const m=findCat(r.k,r.id); if(!m||r.s.sync) return;
+    if(!r.on){ if(u.when==="next") delete m.nextBudget; return; }
+    const v=Math.max(0,c2(r.amt));
+    if(u.when==="now"){ delete m.nextBudget; if(Math.abs(v-c2(m.budget))>=0.005){ m.budget=v; n++; } }
+    else { m.nextBudget=v; n++; }
+  });
+  const nextName=cycleStart(1).toLocaleDateString("en-US",{month:"long"});
+  planUI=null; persist(); checkAlerts(); closeSheet(); render();
+  banner=!n?"No budget changes"
+    :u.when==="now"?`${n} budget${n>1?"s":""} updated`
+    :`${n} budget${n>1?"s":""} planned for ${nextName}. They switch over when the month starts.`;
+  render();
+}
+function planNextHTML(m){
+  return typeof m.nextBudget==="number"&&isFinite(m.nextBudget)&&!syncSource(m)
+    ?`<div class="hint" style="margin-top:3px">Planned for ${esc(cycleStart(1).toLocaleDateString("en-US",{month:"short"}))}: ${fmt(m.nextBudget)}</div>`:"";
+}
+
+// ---------- rebalance ----------
+// Rebalance works out what this month really costs, how much has to be freed up, and
+// where it comes from, in this order (every step shows its math):
+//  1. budget the history says isn't needed (budget above usual spending)
+//  2. the rest of the unspent budgets, spread evenly, never more than the max-cut rule
+//     and never below what's already spent
+//  3. extra payments above a debt's minimum, lowest APR first (if the rule allows)
+// Bills, protected categories and categories that follow an account are never cut.
+const RB_DEFAULT={protect:[],debtToMin:true,maxCut:50,debtFirst:false,coverOver:true,spare:"none"};
+function rbRules(){
+  const r=isObj(S.rbRules)?S.rbRules:{};
+  return {protect:Array.isArray(r.protect)?r.protect.filter(x=>typeof x==="string"):[],
+    debtToMin:r.debtToMin!==false, maxCut:[25,50,75,100].includes(r.maxCut)?r.maxCut:50,
+    debtFirst:r.debtFirst===true, coverOver:r.coverOver!==false,
+    spare:["debt","savings","none"].includes(r.spare)?r.spare:"none"};
+}
+function rbPlan(){
+  const R=rbRules(), c=calc();
+  const income=c2(c.monthNetMin);
+  const billTot=c2(S.monthly.reduce((s,b)=>s+payAmt(b),0));
+  const cats=allCatsWithKey().map(x=>({...x,sync:!!syncSource(x.m)}));
+  const catCost=c2(cats.reduce((s,x)=>s+(x.sync?(Number(x.m.spent)||0):Math.max(Number(x.m.budget)||0,Number(x.m.spent)||0)),0));
+  const over=cats.filter(x=>!x.sync&&(Number(x.m.spent)||0)>(Number(x.m.budget)||0)+0.005).map(x=>({name:x.m.name,amt:c2(x.m.spent-x.m.budget)}));
+  const overTot=c2(over.reduce((s,o)=>s+o.amt,0));
+  const gap=income?c2(income-billTot-catCost):null;     // negative = short
+  const shortBy=gap!==null&&gap<0?-gap:0;
+  const need=c2(Math.max(shortBy,R.coverOver?overTot:0));
+  const changes=[]; let left=need;
+  const cut={};   // ref -> amount cut so far
+  const cand=cats.filter(x=>!x.sync&&!R.protect.includes(catRef(x.k,x.m))&&(Number(x.m.budget)||0)>0);
+  const roomOf=x=>c2(Math.max(0,(Number(x.m.budget)||0)-(Number(x.m.spent)||0)-(cut[catRef(x.k,x.m)]||0)));
+  const addCat=(x,amt,step,why)=>{
+    const ref=catRef(x.k,x.m), prev=cut[ref]||0;
+    cut[ref]=c2(prev+amt); left=c2(left-amt);
+    const ex=changes.find(ch=>ch.type==="cat"&&ch.ref===ref);
+    if(ex){ ex.to=c2(ex.from-cut[ref]); ex.why+=" "+why; return; }
+    changes.push({type:"cat",ref,k:x.k,id:x.m.id,name:x.m.name,from:c2(x.m.budget),to:c2(x.m.budget-cut[ref]),step,why,on:true});
+  };
+  const stepSlack=()=>{
+    const slack=cand.map(x=>{
+      const s=suggestBudget(x.k,x.m); if(!["regular","occasional","idle"].includes(s.kind)) return null;
+      const keep=Math.max(Number(x.m.spent)||0,s.typ);
+      const amt=c2((Number(x.m.budget)||0)-keep-(cut[catRef(x.k,x.m)]||0));
+      return amt>=0.5?{x,s,amt}:null;
+    }).filter(Boolean).sort((a,b)=>b.amt-a.amt);
+    for(const o of slack){
+      if(left<0.005) break;
+      const amt=c2(Math.min(o.amt,left));
+      const why=o.s.kind==="idle"?`Nothing spent here in the last few months, so ${fmt(amt)} can go.`
+        :o.s.kind==="occasional"?`It comes up now and then; ${fmt(o.s.typ)} a month covers it, so ${fmt(amt)} of this budget is extra.`
+        :`Usually ${fmt(o.s.typ)} a month and ${fmt(o.x.m.spent)} spent so far, so ${fmt(amt)} of this budget hasn't been needed.`;
+      addCat(o.x,amt,1,why);
+    }
+  };
+  const stepSpread=()=>{
+    if(left<0.005) return;
+    const pool=cand.map(x=>{
+      const cap=c2((Number(x.m.budget)||0)*R.maxCut/100-(cut[catRef(x.k,x.m)]||0));
+      return {x,room:c2(Math.max(0,Math.min(roomOf(x),cap)))};
+    }).filter(p=>p.room>=0.01);
+    const tot=c2(pool.reduce((s,p)=>s+p.room,0)); if(!tot) return;
+    const share=Math.min(1,left/tot); let taken=0;
+    pool.forEach((p,i)=>{
+      let amt=i===pool.length-1?c2(Math.min(p.room,Math.min(left,tot)-taken)):c2(p.room*share);
+      if(amt<0.01) return; taken=c2(taken+amt);
+      addCat(p.x,amt,2,`Split across budgets with money left: ${fmt(p.room)} unspent here (most it can lose is ${R.maxCut}% of the budget), so it gives ${Math.round(share*100)}% of that.`);
+    });
+  };
+  const stepDebt=()=>{
+    if(!R.debtToMin||left<0.005) return;
+    const extra=S.monthly.filter(b=>(Number(b.minAmt)||0)>0&&payAmt(b)>b.minAmt+0.005).sort((a,b)=>(a.apr||0)-(b.apr||0));
+    for(const b of extra){
+      if(left<0.005) break;
+      const cur=c2(payAmt(b)), take=c2(Math.min(cur-b.minAmt,left)), nv=c2(cur-take);
+      const i0=totalInterest(b.debt,b.apr,cur), i1=totalInterest(b.debt,b.apr,nv);
+      const cost=i0!==null&&i1!==null&&i1-i0>0.5?` Costs about ${fmt(i1-i0)} more interest over the payoff.`:"";
+      left=c2(left-take);
+      changes.push({type:"bill",ref:"bill:"+b.id,id:b.id,name:b.name,from:cur,to:nv,step:3,
+        why:`Payment is above its ${fmt(b.minAmt)} minimum. ${b.apr?b.apr+"% APR is the lowest of your extra payments":"No APR set"}, so it costs the least to drop.${cost}`,on:true});
+    }
+  };
+  if(need>0){
+    stepSlack();
+    if(R.debtFirst){ stepDebt(); stepSpread(); } else { stepSpread(); stepDebt(); }
+  }
+  // spare money, by rule
+  let spare=null;
+  const spareAmt=gap!==null&&gap>0.5?gap:0;
+  if(spareAmt>0.5&&R.spare==="debt"){
+    const t=[...S.monthly.filter(b=>(b.debt||0)>0)].sort((a,b)=>(b.apr||0)-(a.apr||0))[0];
+    if(t){
+      const cur=c2(payAmt(t)), nv=c2(cur+spareAmt);
+      const i0=totalInterest(t.debt,t.apr,cur), i1=totalInterest(t.debt,t.apr,nv);
+      changes.push({type:"bill",ref:"bill:"+t.id,id:t.id,name:t.name,from:cur,to:nv,step:4,
+        why:`Your ${fmt(spareAmt)} spare goes on your highest-APR debt (${t.apr||0}%).${i0!==null&&i1!==null&&i0-i1>0.5?` Saves about ${fmt(i0-i1)} in interest.`:""}`,on:true});
+    } else spare=`You have ${fmt(spareAmt)} spare and no debt to put it on.`;
+  } else if(spareAmt>0.5) spare=R.spare==="savings"?`You have ${fmt(spareAmt)} spare. Move it to savings on payday with "Move money" under +.`:`You have ${fmt(spareAmt)} spare this month.`;
+  return {R,income,billTot,catCost,over,overTot,gap,shortBy,need,changes,stillShort:c2(Math.max(0,left)),spare,cats};
+}
+let rbUI=null;
+function openRebalance(){
+  obComp=null;
+  rbUI={plan:rbPlan(),rules:false};
+  renderRebalance();
+}
+function rbLine(l,v,cls){ return `<div style="display:flex;justify-content:space-between"><span>${l}</span><span class="${cls||""}">${v}</span></div>`; }
+function renderRebalance(){
+  const u=rbUI; if(!u) return;
+  const p=u.plan, R=p.R;
+  const freed=c2(p.changes.filter(ch=>ch.on&&ch.step<4).reduce((s,ch)=>s+(ch.from-ch.to),0));
+  const math=p.income?`<div class="mono" style="font-size:12px;line-height:1.7">
+      ${rbLine("Take-home (lean month)",fmt(p.income))}
+      ${rbLine("− Bills",fmt(p.billTot))}
+      ${rbLine("− Spending budgets",fmt(p.catCost))}
+      ${rbLine(p.gap<0?"Short":"Left over",fmt(Math.abs(p.gap)),(p.gap<0?"r":"g")+"\" style=\"font-weight:700")}
+    </div><div class="hint">A category that's over budget counts what it actually spent.</div>`
+    :`<div class="hint">No income set up yet (add a job with rates), so this only covers overspending.</div>`;
+  const overTxt=p.over.length?`<div style="font-size:13px;margin-top:8px">Over budget: ${p.over.map(o=>`${esc(o.name)} <span class="r">+${fmt(o.amt)}</span>`).join(", ")}</div>`:"";
+  const needTxt=!p.need?`<div style="font-size:13px;margin-top:8px">${p.over.length?"Your spare money covers the overspending, so nothing needs cutting.":"Nothing needs cutting."}</div>`
+    :`<div style="font-size:13px;margin-top:8px">Need to free up <b class="r">${fmt(p.need)}</b>: ${p.shortBy>=p.need-0.005&&p.shortBy>0?"what you're short this month.":"the overspending, so your total spending stays where you planned it."}</div>`;
+  const stepName={1:"Not needed, going by your history",2:"Spread across what's left",3:"Extra debt payments",4:"Spare money"};
+  let lastStep=0;
+  const rows=p.changes.map((ch,i)=>{
+    const hdr=ch.step!==lastStep?`<div class="sec" style="margin:12px 0 2px">${stepName[ch.step]}</div>`:""; lastStep=ch.step;
+    const d=c2(ch.to-ch.from);
+    return hdr+`<div style="padding:8px 0;border-bottom:1px solid var(--line)">
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+        <input type="checkbox" ${ch.on?"checked":""} onchange="rbOn(${i},this.checked)" style="width:18px;height:18px;accent-color:var(--blue)">
+        <span style="flex:1;font-weight:600;font-size:14px">${esc(ch.name)}</span>
+        <span class="mono" style="font-size:12px">${fmt(ch.from)} → ${fmt(ch.to)} <span class="${d<0?"r":"g"}">(${d<0?"−":"+"}${fmt(Math.abs(d))})</span></span></label>
+      <div class="hint" style="margin-left:26px">${ch.type==="bill"?"Bill payment. ":""}${esc(ch.why)}</div>
+    </div>`;
+  }).join("");
+  const protectList=p.cats.filter(x=>!x.sync).map(x=>{ const ref=catRef(x.k,x.m); return `<label style="display:flex;align-items:center;gap:8px;padding:4px 0;cursor:pointer">
+      <input type="checkbox" ${R.protect.includes(ref)?"checked":""} onchange="rbProtect('${ref}',this.checked)" style="width:18px;height:18px;accent-color:var(--blue)">
+      <span style="font-size:13px">${esc(x.m.name)} <span class="d" style="font-size:11px">${esc(CAT_LABEL[x.k]||x.k)}</span></span></label>`; }).join("");
+  const opt=(on,txt,fn)=>`<button class="cbtn ${on?"on":""}" style="flex:1" onclick="${fn}">${txt}</button>`;
+  const rules=`<div style="border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:12px">
+      <div class="hint" style="margin-bottom:6px">Always: bills (rent, utilities and the like) are never cut, categories that follow an account are skipped, and no budget goes below what's already spent.</div>
+      <div class="sec" style="margin:8px 0 2px">Never cut these</div>
+      ${protectList||'<div class="hint">No categories to protect.</div>'}
+      <div class="sec" style="margin:10px 0 4px">Most one category can lose</div>
+      <div style="display:flex;gap:6px">${[25,50,75,100].map(v=>opt(R.maxCut===v,v+"%",`rbRule('maxCut',${v})`)).join("")}</div>
+      <div class="sec" style="margin:10px 0 4px">Extra debt payments</div>
+      <div style="display:flex;gap:6px">${opt(R.debtToMin&&!R.debtFirst,"Use after spending",`rbRule('debt','after')`)}${opt(R.debtToMin&&R.debtFirst,"Use first",`rbRule('debt','first')`)}${opt(!R.debtToMin,"Never",`rbRule('debt','never')`)}</div>
+      <div class="sec" style="margin:10px 0 4px">When a category goes over</div>
+      <div style="display:flex;gap:6px">${opt(R.coverOver,"Always balance it",`rbRule('coverOver',true)`)}${opt(!R.coverOver,"Only if I'm short",`rbRule('coverOver',false)`)}</div>
+      <div class="sec" style="margin:10px 0 4px">Spare money</div>
+      <div style="display:flex;gap:6px">${opt(R.spare==="none","Leave it",`rbRule('spare','none')`)}${opt(R.spare==="debt","Pay debt",`rbRule('spare','debt')`)}${opt(R.spare==="savings","Savings",`rbRule('spare','savings')`)}</div>
+    </div>`;
+  document.getElementById("sheetHost").innerHTML=`
+    <div class="overlay center">
+      <div class="menu" style="padding:16px;max-height:86vh;overflow-y:auto">
+        <div style="font-weight:700;font-size:15px;margin-bottom:8px">Rebalance this month</div>
+        ${math}${overTxt}${needTxt}
+        ${rows}
+        ${p.stillShort>0.005?`<div style="font-size:13px;margin-top:10px" class="r">Still short ${fmt(p.stillShort)} after everything the rules allow. Loosen a rule, raise income, or drop a bill.</div>`:""}
+        ${p.need>0&&p.changes.some(ch=>ch.step<4)?`<div class="hint" style="margin-top:8px">Ticked changes free up ${fmt(freed)} of the ${fmt(p.need)}.</div>`:""}
+        ${p.spare?`<div style="font-size:13px;margin-top:10px">${esc(p.spare)}</div>`:""}
+        <a href="#" style="display:block;margin-top:12px;font-size:13px" onclick="event.preventDefault();rbUI.rules=!rbUI.rules;renderRebalance()">${u.rules?"Hide rules":"Rules ⚙"}</a>
+        ${u.rules?rules:""}
+        <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px">
+          <button class="btn ghost" style="width:auto" onclick="rbUI=null;closeSheet()">${p.changes.length?"Cancel":"Close"}</button>
+          ${p.changes.length?`<button class="btn green" style="width:auto" onclick="rebalanceApply()">Apply ticked</button>`:""}
+        </div>
+      </div>
+    </div>`;
+}
+function rbOn(i,on){ const ch=rbUI&&rbUI.plan.changes[i]; if(ch){ ch.on=!!on; renderRebalance(); } }
+function rbSetRules(fn){ const r=rbRules(); fn(r); S.rbRules=r; persist(); if(rbUI){ rbUI.plan=rbPlan(); renderRebalance(); } }
+function rbProtect(ref,on){ rbSetRules(r=>{ r.protect=r.protect.filter(x=>x!==ref); if(on) r.protect.push(ref); }); }
+function rbRule(k,v){
+  rbSetRules(r=>{
+    if(k==="debt"){ r.debtToMin=v!=="never"; r.debtFirst=v==="first"; }
+    else if(k==="maxCut") r.maxCut=Number(v);
+    else if(k==="coverOver") r.coverOver=!!v;
+    else if(k==="spare") r.spare=v;
+  });
+}
+function rebalanceApply(){
+  const u=rbUI; if(!u) return;
+  const picked=u.plan.changes.filter(ch=>ch.on);
+  if(!picked.length){ rbUI=null; closeSheet(); return; }
   checkpoint();
   const clean={...S}; delete clean.__undo;
   const snapshot=JSON.stringify(clean);
-  const c=calc();
-  const income=c.monthNetMin;             // plan against the lean month
-  const changes=[];
-  const variable=()=>[...S.misc,...(S.health||[]),...(S.transport||[])];
-  const varTotal=()=>budgetSum(variable());
-  const billTotal=()=>S.monthly.reduce((s,b)=>s+payAmt(b),0);
-  let gap=income-(billTotal()+varTotal());  // negative = short
-
-  if(gap<0){
-    // Short. Free money up — order depends on priority.
-    const cutBillsToMin=()=>{
-      // bills where you're paying above the minimum can drop back
-      const over=S.monthly.filter(b=>b.minAmt>0&&payAmt(b)>b.minAmt+0.005)
-        .sort((a,b)=>(a.apr||0)-(b.apr||0)); // give up the lowest-APR extra payments first
-      for(const b of over){
-        if(gap>=0) break;
-        const cur=payAmt(b), room=cur-b.minAmt, take=Math.min(room,-gap);
-        const nv=Math.round((cur-take)*100)/100;
-        S.monthly=S.monthly.map(x=>x.id===b.id?{...x,amt:nv,schedAmt:0}:x);
-        changes.push(`${b.name}: payment ${fmt(cur)} → ${fmt(nv)} (minimum is ${fmt(b.minAmt)})`);
-        gap+=take;
-      }
-    };
-    const trimVariable=()=>{
-      if(gap>=0) return;
-      const tot=varTotal(); if(tot<=0) return;
-      const need=Math.min(-gap,tot);
-      const ratio=(tot-need)/tot;
-      ["misc","health","transport"].forEach(k=>{
-        S[k]=(S[k]||[]).map(m=>{
-          if(m.budget<=0||syncSource(m)) return m;
-          const nv=Math.max(0,Math.round(m.budget*ratio*100)/100);
-          if(Math.abs(nv-m.budget)>0.005) changes.push(`${m.name} budget ${fmt(m.budget)} → ${fmt(nv)}`);
-          return {...m,budget:nv};
-        });
-      });
-      gap+=need;
-    };
-    if(priority==="debt"){ trimVariable(); cutBillsToMin(); }
-    else { cutBillsToMin(); trimVariable(); }
-    if(gap<-0.5) changes.push(`⚠ Still short ${fmt(-gap)} after trimming everything adjustable. Income needs to rise or a fixed bill needs to go.`);
-  } else if(gap>0.5){
-    // Surplus. Put it to work.
-    if(priority==="debt"){
-      const target=[...S.monthly.filter(b=>(b.debt||0)>0)].sort((a,b)=>(b.apr||0)-(a.apr||0))[0];
-      if(target){
-        const cur=payAmt(target), nv=Math.round((cur+gap)*100)/100;
-        S.monthly=S.monthly.map(x=>x.id===target.id?{...x,amt:nv,schedAmt:0}:x);
-        const before=totalInterest(target.debt,target.apr,cur), after=totalInterest(target.debt,target.apr,nv);
-        changes.push(`${target.name} (${target.apr||0}% APR): payment ${fmt(cur)} → ${fmt(nv)}, putting your ${fmt(gap)} surplus against your priciest debt`);
-        if(before!==null&&after!==null&&before-after>0.5) changes.push(`↳ saves about ${fmt(before-after)} in interest`);
-      } else changes.push(`You have ${fmt(gap)} spare and no debt to attack — that surplus is free to save or spend.`);
-    } else if(priority==="savings"){
-      changes.push(`You have ${fmt(gap)} spare each lean month. Move it to savings on payday — the app won't do transfers for you, but "Move money" under + makes it one tap.`);
-    } else {
-      changes.push(`You have ${fmt(gap)} spare each lean month. Nothing needs cutting — that's genuinely free cash.`);
-    }
-  } else {
-    changes.push("Your budget already lines up with your minimum income — nothing worth changing.");
-  }
-  S.__undo={snapshot,ts:Date.now(),changes,after:undoKey(S)};
-  persist(); checkAlerts(); closeSheet(); render();
-  document.getElementById("sheetHost").innerHTML=`
-    <div class="overlay center" onclick="if(event.target===this)closeSheet()">
-      <div class="menu" style="padding:16px;max-height:82vh;overflow-y:auto">
-        <div style="font-weight:700;font-size:15px;margin-bottom:10px">Rebalanced</div>
-        <div style="font-size:13px;line-height:1.6">${changes.length?changes.map(x=>"• "+x).join("<br><br>"):"No changes needed."}</div>
-        <div class="hint" style="margin-top:12px">A backup was saved automatically. Use the bar at the top of the app to undo or keep this.</div>
-        <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn" style="width:auto" onclick="closeSheet()">OK</button></div>
-      </div>
-    </div>`;
+  const texts=[];
+  picked.forEach(ch=>{
+    if(ch.type==="cat"){ const m=findCat(ch.k,ch.id); if(m){ m.budget=c2(ch.to); texts.push(`${ch.name} budget ${fmt(ch.from)} → ${fmt(ch.to)}`); } }
+    else { S.monthly=S.monthly.map(x=>x.id===ch.id?{...x,amt:c2(ch.to),schedAmt:0}:x); texts.push(`${ch.name}: payment ${fmt(ch.from)} → ${fmt(ch.to)}`); }
+  });
+  S.__undo={snapshot,ts:Date.now(),changes:texts};
+  rbUI=null; persist(); checkAlerts(); closeSheet(); render();
+  banner=`Rebalanced: ${texts.length} change${texts.length>1?"s":""}. Undo or keep it from the bar at the top.`;
+  render();
 }
 function rebalanceUndo(){
   if(!S.__undo) return;
@@ -3826,6 +4085,9 @@ function analyzeBudget(){
   [["Misc",S.misc],["Health",S.health||[]],["Transportation",S.transport||[]]].forEach(([label,arr])=>{
     arr.forEach(m=>{ if(m.budget>0&&m.spent>m.budget) recs.push(`• ${label}: "${esc(m.name)}" is over by ${fmt(m.spent-m.budget)}.`); });
   });
+  // budgets that don't match how the money is really spent
+  { const off=allCatsWithKey().map(({k,m})=>({m,s:suggestBudget(k,m)})).filter(x=>!x.s.sync&&x.s.kind!=="none"&&x.s.kind!=="idle"&&Math.abs(x.s.amt-c2(x.m.budget))>=5);
+    if(off.length) recs.push(`• ${off.length} budget${off.length>1?"s don't":" doesn't"} match how you've been spending: ${off.slice(0,4).map(x=>`${esc(x.m.name)} ${fmt(x.m.budget)} → ${fmt(x.s.amt)}`).join(", ")}${off.length>4?", …":""}. Tap 🗓️ Plan to see why and apply.`); }
   // bills paying above minimum (schedAmt) — highlight potential slack
   const overpay=S.monthly.filter(b=>b.schedAmt>0&&b.schedAmt>b.amt);
   if(overpay.length){
@@ -5498,7 +5760,7 @@ function budgetTab(c){
       <div style="display:flex;justify-content:space-between;margin-bottom:4px">
         <span style="font-weight:600;font-size:13px">${esc(m.name)}${m.cat?` <span class="chip">${esc(titleCase(m.cat))}</span>`:""}${!syncSource(m)&&m.acct&&acctName(m.acct)?` <span class="chip b">${esc(acctName(m.acct))}</span>`:""}${syncSource(m)?` <span class="chip b">⟲ ${esc(syncSource(m).name)}</span>`:""}</span>
         <span class="mono ${pct>100?"r":"d"}" style="font-size:12px">${fmt(m.spent)} / ${fmt(m.budget)}</span>
-      </div>${bar(pct,pct>100?"var(--red)":pct>75?"var(--amber)":"var(--green)")}${syncLineHTML(m)}${vsLastHTML(key,m)}${carryIn(m)>0?`<div class="hint" style="margin-top:3px">Includes ${fmt(carryIn(m))} carried from earlier overspending</div>`:""}</div>`;
+      </div>${bar(pct,pct>100?"var(--red)":pct>75?"var(--amber)":"var(--green)")}${syncLineHTML(m)}${vsLastHTML(key,m)}${planNextHTML(m)}${carryIn(m)>0?`<div class="hint" style="margin-top:3px">Includes ${fmt(carryIn(m))} carried from earlier overspending</div>`:""}</div>`;
   };
   const misc=S.misc.map(m=>catRow('misc',m)).join("");
   const health=(S.health||[]).map(m=>catRow('health',m)).join("");
@@ -5539,6 +5801,9 @@ function budgetTab(c){
     </div>
     <div style="display:flex;gap:8px;margin-top:12px">
       <button class="btn ghost" style="flex:1" onclick="analyzeBudget()">📊 Analyze</button>
+      <button class="btn ghost" style="flex:1" onclick="openPlanNext()">🗓️ Plan</button>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:8px">
       <button class="btn ghost" style="flex:1" onclick="openRebalance()">⚖️ Rebalance</button>
       <button class="btn ghost" style="flex:1" onclick="openSpendChart()">📈 Spending</button>
     </div>

@@ -12,6 +12,7 @@ npm install jsdom          # once, somewhere on NODE_PATH
 node tools/bank-test/test-bankpage.js
 node tools/bank-test/test-ledger-page.js
 node tools/bank-test/test-autopay.js
+node tools/bank-test/test-plan-rebalance.js
 ```
 
 Never put a real login, bank page or balance in this folder: the repo is public.
