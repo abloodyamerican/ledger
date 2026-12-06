@@ -11,6 +11,7 @@ Ledger's auto update without a real bank. "Example Credit Union" and every numbe
 npm install jsdom          # once, somewhere on NODE_PATH
 node tools/bank-test/test-bankpage.js
 node tools/bank-test/test-ledger-page.js
+node tools/bank-test/test-autopay.js
 ```
 
 Never put a real login, bank page or balance in this folder: the repo is public.

@@ -36,6 +36,7 @@
   .amt{font-family:var(--mono);font-weight:600;font-size:15px}
   .chip{font-size:10px;color:var(--blue);margin-left:6px;border:1px solid var(--line);border-radius:4px;padding:1px 5px;white-space:nowrap}
   .chip.p{color:var(--purple)}
+  .chip.g{color:var(--green)}
   .lnk{color:var(--purple);font-size:11px;margin-left:6px}
   .krow{display:flex;justify-content:space-between;align-items:baseline;padding:7px 0}
   .krow.top{border-top:1px solid var(--line)}
@@ -288,6 +289,7 @@ function rollAnnual(d){
   });
   return n;
 }
+const AP_NOTE=/auto\s*-?\s*pa(y|id|yment)/i;
 const LIST_KEYS=Object.keys(SEED).filter(k=>Array.isArray(SEED[k]));
 function migrate(d){
   const base=JSON.parse(JSON.stringify(SEED));
@@ -304,6 +306,10 @@ function migrate(d){
   d.jobs=d.jobs.map(j=>{ const o={rates:[],stubs:[],pct:0,freq:"biweekly",archived:false,title:"",type:"pt",payAnchor:"",labelRates:[],schedule:[],scheduleArchive:[],...j};
     ["rates","stubs","labelRates","schedule","scheduleArchive"].forEach(k=>{ o[k]=arr(o[k]).filter(isObj); });
     return o; });
+  // Autopay switch. Bills from before it existed get it on when their note says autopay
+  // (the note stays as it is); after that it's whatever you set.
+  d.monthly.forEach(b=>{ b.autopay=b.autopay===undefined?AP_NOTE.test(String(b.note||"")):!!b.autopay; });
+  d.annual.forEach(b=>{ b.autopay=!!b.autopay; });
   if(!d.health) d.health=[];
   if(!d.transport) d.transport=[];
   if(d.healthYear===undefined) d.healthYear=0;
@@ -345,7 +351,7 @@ function syncAnnualToMonthly(){
     const already=S.monthly.some(b=>b.fromAnnual===ab.id&&b.forMonth===mk);
     if(already) return;
     S.monthly.push({...BLANK.monthly,id:Date.now()+Math.random(),name:ab.name,due:d.getDate(),
-      minAmt:ab.amt,amt:ab.amt,paid:!!ab.paid,url:ab.url||"",fromAnnual:ab.id,forMonth:mk});
+      minAmt:ab.amt,amt:ab.amt,paid:!!ab.paid,url:ab.url||"",autopay:!!ab.autopay,fromAnnual:ab.id,forMonth:mk});
     added++;
   });
   if(added){ persist(); banner=`${added} annual bill${added>1?"s":""} added to this month's bills`; }
@@ -819,6 +825,13 @@ function calc(){
 }
 
 // ---------- notifications ----------
+// an autopay bill on or past its due date: ask if it went through, or say it didn't
+function apAlert(k,b,on){
+  const d=apDue(k,b), amt=fmt(k==="annual"?b.amt:payAmt(b));
+  return b.apNo===d
+    ?{key:"apno-"+b.id+"-"+d,title:"Autopay didn't go through",body:`${b.name} — ${amt} (due the ${on}) still needs paying`}
+    :{key:"ap-"+b.id+"-"+d,title:"Did autopay go through?",body:`${b.name} — ${amt} was due the ${on}. Did autopay go through?`};
+}
 function collectAlerts(){
   const out=[];
   const st=S.settings;
@@ -832,12 +845,14 @@ function collectAlerts(){
     const dd=billDateIn(b,cycleBase);
     const diff=dayDiff(dd,now);
     const on=ord(dd.getDate());
+    if(b.autopay&&diff<=0){ out.push(apAlert("monthly",b,on)); return; }
     if(diff>=0&&diff<=st.dueDays) out.push({key:"bill-"+b.id,title:"Bill due "+(diff===0?"today":"in "+diff+" day"+(diff>1?"s":"")),body:`${b.name} — ${fmt(payAmt(b))} due the ${on}`});
     else if(diff<0) out.push({key:"late-"+b.id,title:"Bill overdue",body:`${b.name} was due the ${on} — ${fmt(payAmt(b))}`});
   });
   S.annual.filter(b=>!b.paid&&b.date).forEach(b=>{
     const dd=new Date(b.date+"T12:00"); dd.setHours(0,0,0,0);
     const diff=Math.round((dd-now)/86400000);
+    if(b.autopay&&diff<=0){ out.push(apAlert("annual",b,ord(dd.getDate()))); return; }
     if(diff>=0&&diff<=st.dueDays) out.push({key:"ann-"+b.id,title:"Annual bill due "+(diff===0?"today":"in "+diff+" days"),body:`${b.name} — ${fmt(b.amt)}`});
   });
   if(st.overBudget!==false){
@@ -867,12 +882,14 @@ function buildSchedule(){
     for(let k=0;k<=2;k++){
       if(k===0&&x.paid) continue;
       const due=billDateIn(x,new Date(cyc.getFullYear(),cyc.getMonth()+k,1)); due.setHours(0,0,0,0);
-      remind(due,"Bill due",x.name+" — "+fmt(payAmt(x)));
+      remind(due,x.autopay?"Autopay":"Bill due",x.name+" — "+fmt(payAmt(x)));
+      if(x.autopay){ const nx=new Date(due); nx.setDate(nx.getDate()+1); push(nx,"Did autopay go through?",x.name+" — "+fmt(payAmt(x))+". Open Ledger to confirm"); }
     }
   });
   S.annual.filter(x=>!x.paid&&x.date).forEach(x=>{
     const due=new Date(x.date+"T12:00"); due.setHours(0,0,0,0);
-    remind(due,"Annual bill due",x.name+" — "+fmt(x.amt));
+    remind(due,x.autopay?"Annual autopay":"Annual bill due",x.name+" — "+fmt(x.amt));
+    if(x.autopay){ const nx=new Date(due); nx.setDate(nx.getDate()+1); push(nx,"Did autopay go through?",x.name+" — "+fmt(x.amt)+". Open Ledger to confirm"); }
   });
   out.sort((a,b)=>a.d<b.d?-1:a.d>b.d?1:0);
   return out.slice(0,150);
@@ -1060,6 +1077,98 @@ function findCarry(cat,id,cid){
 
 // The month-end pop-up: one row per category that went over.
 let carryUI=null;
+// ---------- autopay check ----------
+// Ledger can't see the bank, so on or after an autopay bill's due date it asks whether
+// the payment went through. Yes ticks it paid (like the ✓). No leaves it unpaid and
+// flags it to check. Not sure yet asks again tomorrow.
+let apUI=false;
+// this cycle's due date for the bill (YYYY-MM-DD), or "" if it has none
+function apDue(k,b){
+  if(k==="monthly") return b.due>0&&!b.fromAnnual?ymd(billDateIn(b,cycleStart(0))):"";
+  return typeof b.date==="string"&&/^\d{4}-\d\d-\d\d$/.test(b.date)?b.date:"";
+}
+function autopayPending(){
+  const t=ymd(today0()), out=[];
+  ["monthly","annual"].forEach(k=>(S[k]||[]).forEach(b=>{
+    if(!b.autopay||b.paid) return;
+    const d=apDue(k,b); if(!d||d>t) return;
+    if(b.apNo===d||b.apLater===t) return;
+    out.push({k,id:b.id,d});
+  }));
+  return out;
+}
+const apOnDebt=x=>x.kind==="credit"?!!x.link&&S.monthly.some(m=>m.link===x.link&&m.autopay):!!x.autopay;
+function apFlagHTML(k,b){
+  if(!b.autopay||b.paid) return "";
+  const d=apDue(k,b); if(!d||b.apNo!==d) return "";
+  return `<div style="font-size:11px;color:var(--red);margin-top:2px">Autopay didn't go through · <span style="text-decoration:underline;cursor:pointer" onclick="event.stopPropagation();apAnswer('${k}',${b.id},'yes')">it did now</span></div>`;
+}
+const apShown=()=>apUI&&!!document.getElementById("apAsk");
+function openAutopayAsk(){
+  if(apShown()){ renderAutopayAsk(); return; }
+  const host=document.getElementById("sheetHost");
+  if(!host||host.innerHTML.trim()||autoQGet()) return;  // something else is open, or balances are updating
+  if(!autopayPending().length) return;
+  apUI=true; renderAutopayAsk();
+}
+function renderAutopayAsk(){
+  const rows=autopayPending();
+  if(!rows.length){ if(apShown()) closeSheet(); apUI=false; return; }
+  const item=r=>{
+    const b=S[r.k].find(x=>x.id===r.id); if(!b) return "";
+    const due=new Date(r.d+"T12:00").toLocaleDateString("en-US",{month:"short",day:"numeric"});
+    return `<div style="padding:10px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;justify-content:space-between;gap:8px">
+        <span style="font-weight:600;font-size:14px">${esc(b.name)}</span>
+        <span class="mono" style="font-weight:600">${fmt(r.k==="annual"?b.amt:payAmt(b))}</span>
+      </div>
+      <div class="hint">Due ${due}${b.acct?" · from "+esc(b.acct):""}</div>
+      <div style="display:flex;gap:8px;margin-top:8px">
+        <button class="cbtn on" style="flex:1" onclick="apAnswer('${r.k}',${r.id},'yes')">Yes, it went through</button>
+        <button class="cbtn" style="flex:1;color:var(--red)" onclick="apAnswer('${r.k}',${r.id},'no')">No</button>
+      </div>
+      <button class="btn ghost" style="width:100%;margin-top:6px;padding:6px;font-size:12px" onclick="apAnswer('${r.k}',${r.id},'later')">Not sure yet</button>
+    </div>`;
+  };
+  document.getElementById("sheetHost").innerHTML=`
+    <div class="overlay center" id="apAsk">
+      <div class="menu" style="padding:16px;max-height:84vh;overflow-y:auto">
+        <div style="font-weight:700;font-size:15px;margin-bottom:6px">Did autopay go through?</div>
+        <div class="hint" style="margin-bottom:6px">Check the account if you're not sure. A low balance can make an autopay fail.</div>
+        ${rows.map(item).join("")}
+        <div class="hint" style="margin-top:10px">Yes ticks it paid. No keeps it unpaid and marks it so you can sort it out. Not sure yet asks again tomorrow.</div>
+        <div style="display:flex;justify-content:flex-end;margin-top:12px">
+          <button class="btn ghost" style="width:auto;padding:8px 16px" onclick="apLaterAll()">Ask me tomorrow</button>
+        </div>
+      </div>
+    </div>`;
+}
+function apAnswer(k,id,ans){
+  const b=(S[k]||[]).find(x=>x.id===id);
+  if(b){
+    const d=apDue(k,b);
+    if(ans==="yes"){
+      checkpoint();
+      S[k]=S[k].map(x=>x.id===id?{...x,paid:true,apNo:"",apLater:""}:x);
+      syncAnnualPaid(k,id);
+      addLog({name:b.name,action:"paid (autopay)",delta:-(k==="annual"?Number(b.amt)||0:payAmt(b)),cat:k});
+    } else if(ans==="no"){
+      checkpoint();
+      S[k]=S[k].map(x=>x.id===id?{...x,apNo:d,apLater:""}:x);
+      addLog({name:b.name,action:"autopay didn't go through",delta:0,cat:k});
+    } else {
+      S[k]=S[k].map(x=>x.id===id?{...x,apLater:ymd(today0())}:x);
+    }
+    persist(); checkAlerts(); render(true);
+  }
+  if(apShown()) renderAutopayAsk();
+}
+function apLaterAll(){
+  const t=ymd(today0());
+  autopayPending().forEach(r=>{ S[r.k]=S[r.k].map(x=>x.id===r.id?{...x,apLater:t}:x); });
+  persist(); if(apShown()) closeSheet(); apUI=false; render(true);
+}
+
 function openCarryAsk(){
   const rows=(S.carryAsk||[]).map(a=>{ const f=findCarry(a.cat,a.id,a.cid); return f?{...a,months:carryMonthsOf(f.c),spread:carryMonthsOf(f.c)>1}:null; }).filter(Boolean);
   if(!rows.length){ if((S.carryAsk||[]).length){ S.carryAsk=[]; quietSave=true; try{ persist(); }finally{ quietSave=false; } } return; }
@@ -1143,6 +1252,7 @@ function applyCarryAsk(){
   });
   S.carryAsk=[]; carryUI=null;
   persist(); closeSheet(); checkAlerts(); render();
+  openAutopayAsk();
 }
 
 // In the category's edit sheet: what's carried in, with a slider to re-plan it.
@@ -1896,9 +2006,12 @@ function openSnapshot(){
 }
 
 // ---------- edit sheet ----------
+function apBoxHTML(){
+  return `<label class="fld" style="flex-direction:row;align-items:center;gap:8px;min-width:100%"><input type="checkbox" ${F.autopay?"checked":""} onchange="fSetBool('autopay',this.checked)" style="width:auto"><span style="text-transform:none">Autopay is on. On the due date Ledger asks if the payment went through.</span></label>`;
+}
 const BLANK={
-  monthly:{name:"",due:1,minAmt:0,amt:0,paid:false,debt:0,apr:0,note:"",link:"",acct:"",schedAmt:0,schedDate:"",url:"",hcat:"",janStart:false},
-  annual:{name:"",date:new Date().getFullYear()+"-01-01",amt:0,paid:false,url:"",recur:true},
+  monthly:{name:"",due:1,minAmt:0,amt:0,paid:false,debt:0,apr:0,note:"",link:"",acct:"",schedAmt:0,schedDate:"",url:"",hcat:"",janStart:false,autopay:false},
+  annual:{name:"",date:new Date().getFullYear()+"-01-01",amt:0,paid:false,url:"",recur:true,autopay:false},
   invest:{name:"",apy:0,amt:0,goal:1000,link:"",url:""},
   cash:{name:"",tag:"",amt:0,apy:0,link:"",savings:false,minKeep:0,last4:"",l4type:"account",url:""},
   credit:{name:"",limit:0,debt:0,apr:0,note:"",link:"",last4:"",url:""},
@@ -1915,7 +2028,7 @@ function openEdit(t,id){
   F=item?JSON.parse(JSON.stringify(item)):JSON.parse(JSON.stringify(BLANK[t]));
   renderSheet();
 }
-function closeSheet(){ editing=null; F=null; document.getElementById("sheetHost").innerHTML=""; }
+function closeSheet(){ editing=null; F=null; apUI=false; document.getElementById("sheetHost").innerHTML=""; }
 // Guarded close: warns before discarding an in-progress paystub that has data.
 function tryCloseSheet(){
   if(editing&&editing.tab==="stub"&&F){
@@ -1978,6 +2091,8 @@ function saveSheet(){
     }
   } else { F.id=Date.now(); S[key].push(F); addLog({name:F.name,action:"added",delta:0,cat:key}); }
   if(pushLink) propagateLink(F.link,F[vfLink]);
+  if(key==="annual") S.monthly=S.monthly.map(m=>m.fromAnnual===F.id?{...m,autopay:!!F.autopay}:m);
+  if(key==="monthly"&&F.fromAnnual) S.annual=S.annual.map(a=>a.id===F.fromAnnual?{...a,autopay:!!F.autopay}:a);
   // keep APR consistent across linked records
   if(F.link){
     if(Number(F.apr||0)>0){
@@ -2125,6 +2240,7 @@ function renderSheet(){
           <option value="">— none —</option>
           ${opts.map(a=>`<option value="${esc(a)}" ${F.acct===a?"selected":""}>${esc(a)}</option>`).join("")}
         </select></label>`;
+      body+=apBoxHTML();
       body+=`<div style="width:100%;padding:10px;background:var(--panel2);border:1px solid var(--line);border-radius:10px">
         <div style="font-size:10px;text-transform:uppercase;letter-spacing:1px;color:var(--amber);margin-bottom:8px">This month only — scheduled for a different amount?</div>
         <div style="display:flex;gap:10px">
@@ -2148,6 +2264,7 @@ function renderSheet(){
     if(t==="annual"){
       body+=fld("Due date","f_date","date",F.date,`onchange="fSet('date',this.value)"`);
       body+=fld("Amount","f_amt","number",F.amt,`oninput="fSetNum('amt',this.value)"`);
+      body+=apBoxHTML();
       body+=`<label class="fld" style="flex-direction:row;align-items:center;gap:8px;min-width:100%"><input type="checkbox" ${F.recur!==false?"checked":""} onchange="fSet('recur',this.checked)" style="width:auto"><span style="text-transform:none">Repeats every year (after its date passes, a paid bill comes back unpaid for next year)</span></label>`;
       body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="site or app link"`);
     }
@@ -5374,7 +5491,7 @@ function jobsListHTML(c){
 
 function budgetTab(c){
   const dueList=c.dueBefore.map(b=>`<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--dim);padding:2px 0 2px 12px">
-    <span>${esc(b.name)} <span class="${billDaysLeft(b)<0&&!b.paid?"r":"d"}">(the ${ord(billDateIn(b,cycleStart(b.paid?1:0)).getDate())})</span></span><span class="mono">${fmt(c.eff(b))}</span></div>`).join("");
+    <span>${esc(b.name)}${b.autopay?' <span class="g">· autopay</span>':""} <span class="${billDaysLeft(b)<0&&!b.paid?"r":"d"}">(the ${ord(billDateIn(b,cycleStart(b.paid?1:0)).getDate())})</span></span><span class="mono">${fmt(c.eff(b))}</span></div>`).join("");
   const catRow=(key,m)=>{
     const pct=m.budget?(m.spent/m.budget)*100:0;
     return `<div style="margin-bottom:12px;cursor:pointer" onclick="openEdit('${key}',${m.id})">
@@ -5466,8 +5583,9 @@ function monthlyTab(c){
     <div class="row-item" style="border-left:3px solid ${dueColor(b)}" onclick="openEdit('monthly',${b.id})">
       <button class="chk ${b.paid?"on":""}" onclick="event.stopPropagation();togglePaid('monthly',${b.id})">${b.paid?"✓":""}</button>
       <div style="flex:1;min-width:0">
-        <div class="name" style="${b.paid?"text-decoration:line-through;opacity:.55":""}">${esc(b.name)}${b.link?'<span class="lnk">⟲</span>':""}${b.acct?`<span class="chip">${esc(b.acct)}</span>`:""}</div>
+        <div class="name" style="${b.paid?"text-decoration:line-through;opacity:.55":""}">${esc(b.name)}${b.link?'<span class="lnk">⟲</span>':""}${b.acct?`<span class="chip">${esc(b.acct)}</span>`:""}${b.autopay?'<span class="chip g">Autopay</span>':""}</div>
         <div class="sub">${b.due?"Due "+monthShort()+" "+ord(billDateIn(b,viewBase).getDate()):"No due date"}${b.debt>0?` <span class="r">· owes ${fmt(b.debt)}</span>`:""}${(b.minAmt>0&&payAmt(b)-b.minAmt>0.005)?` <span class="d">· min ${fmt(b.minAmt)}</span>`:""}${(!(Number(b.amt||0)>0)&&!(b.schedAmt>0)&&b.minAmt>0)?' <span class="b">· recommended</span>':""}${b.fromAnnual?' <span class="chip">Annual</span>':""}</div>
+        ${off===0?apFlagHTML("monthly",b):""}
         ${b.schedAmt>0?`<div style="font-size:11px;color:var(--amber);margin-top:2px">⏱ Scheduled ${fmt(b.schedAmt)}${b.schedDate?" on "+fmtDate(b.schedDate):""}</div>`:""}
       </div>
       ${b.url?`<button class="btn ghost" style="padding:5px 9px;font-size:13px" onclick="openExt('${esc(b.url)}',event)">↗</button>`:""}
@@ -5519,8 +5637,9 @@ function annualTab(c){
     <div class="row-item" onclick="openEdit('annual',${b.id})">
       <button class="chk ${b.paid?"on":""}" onclick="event.stopPropagation();togglePaid('annual',${b.id})">${b.paid?"✓":""}</button>
       <div style="flex:1">
-        <div class="name" style="${b.paid?"text-decoration:line-through;opacity:.55":""}">${esc(b.name)}</div>
+        <div class="name" style="${b.paid?"text-decoration:line-through;opacity:.55":""}">${esc(b.name)}${b.autopay?'<span class="chip g">Autopay</span>':""}</div>
         <div class="sub">${new Date(b.date+"T12:00").toLocaleDateString("en-US",(b.date||"").slice(0,4)===String(new Date().getFullYear())?{month:"short",day:"numeric"}:{month:"short",day:"numeric",year:"numeric"})}${b.lastPaid?` <span class="d">· paid ${fmtDate(b.lastPaid)}</span>`:""}${b.recur===false?' <span class="chip">One time</span>':""}</div>
+        ${apFlagHTML("annual",b)}
       </div>
       <div style="display:flex;align-items:center;gap:8px">${b.url?`<button class="btn ghost" style="padding:5px 9px;font-size:13px" onclick="openExt('${esc(b.url)}',event)">↗</button>`:""}<div class="amt" style="${b.paid?"opacity:.5":""}">${fmt(b.amt)}</div></div>
     </div>`).join("");
@@ -5568,7 +5687,7 @@ function debtTab(c){
     return `<div class="row-item" style="border-left:3px solid ${x.apr>20?"var(--red)":x.apr>0?"var(--amber)":"var(--green)"}" onclick="openEdit('${x.kind}',${x.id})">
       ${debtSort==="payoff"?`<div class="mono d" style="font-size:18px;font-weight:700;width:24px">${i+1}</div>`:""}
       <div style="flex:1">
-        <div class="name">${esc(x.name)}${x.last4?` <span class="mono d" style="font-size:11px">••${esc(x.last4)}</span>`:""}${x.link?'<span class="lnk">⟲</span>':""}<span class="chip">${x.type}</span>${x.hcat?`<span class="chip p">${esc(titleCase(x.hcat))}</span>`:""}</div>
+        <div class="name">${esc(x.name)}${x.last4?` <span class="mono d" style="font-size:11px">••${esc(x.last4)}</span>`:""}${x.link?'<span class="lnk">⟲</span>':""}<span class="chip">${x.type}</span>${apOnDebt(x)?'<span class="chip g">Autopay</span>':""}${x.hcat?`<span class="chip p">${esc(titleCase(x.hcat))}</span>`:""}</div>
         <div class="sub">${x.apr||0}% APR${m>0.01?` <span class="a">· ~${fmt(m)}/mo interest</span>`:""}${debtSort==="payoff"&&quickWin(x)?' <span class="g">· quick win</span>':""}${x.note?" · "+esc(x.note):""}</div>
       </div>
       <div style="display:flex;align-items:center;gap:8px">${x.url?`<button class="btn ghost" style="padding:4px 8px;font-size:12px" onclick="openExt('${esc(x.url)}',event)">↗</button>`:""}<div class="amt r">${fmt(x.debt)}</div></div>
@@ -5706,6 +5825,7 @@ window.ledgerBack=function(){
     if(scanCtx&&scanCtx.waiting){ scanCtx.waiting=false; scanBack(); return true; }
     const host=document.getElementById("sheetHost");
     if(host&&host.innerHTML.trim()){
+      if(apShown()){ apLaterAll(); return true; }
       if(editing&&editing.tab==="stub") tryCloseSheet(); else closeSheet();
       return true;
     }
@@ -5730,7 +5850,10 @@ function boot(){
   weeklyAutoBackup();
   setTimeout(rcPrune,5000);
   openCarryAsk();
+  openAutopayAsk();
   setInterval(checkAlerts,30*60*1000);
+  // coming back to the app (a new day, or from a notification): ask about autopay bills
+  document.addEventListener("visibilitychange",()=>{ if(!document.hidden) setTimeout(()=>{ try{ checkAlerts(); openAutopayAsk(); }catch(e){} },1500); });
 }
 // If the saved data still can't be shown, don't white-screen: offer to save it and recover.
 function bootFailed(err){
