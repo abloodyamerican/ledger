@@ -4132,6 +4132,23 @@ function aiInfo(){
   }catch(e){ return null; }
 }
 const aiName=p=>p==="hermes"?"Hermes":"Claude";
+// Claude models offered for Analyze. Prices are Anthropic's published API prices
+// (US dollars per million tokens, checked Dec 2026). A typical Analyze sends about
+// 2,500 tokens (instructions + budget summary) and gets about 4,500 back (Claude's
+// thinking + the answer), which matches the ~10¢ an Opus ask cost on the phone.
+const AI_MODELS=[
+  {id:"claude-haiku-5-5", name:"Haiku 5.5", sub:"Fastest and cheapest. Plenty for budget advice.", inP:0.10, outP:0.50},
+  {id:"claude-sonnet-5-5",name:"Sonnet 5.5",sub:"More careful with tricky debt or uneven income.", inP:2,    outP:10},
+  {id:"claude-opus-5-5",  name:"Opus 5.5",  sub:"Most capable, most expensive.",                   inP:4,    outP:20},
+];
+const AI_TYP_IN=2500, AI_TYP_OUT=4500;
+function aiModel(id){ return AI_MODELS.find(m=>m.id===id)||AI_MODELS[0]; }
+function aiCostCents(m){ return (AI_TYP_IN*m.inP+AI_TYP_OUT*m.outP)/1e6*100; }
+function aiCostLabel(m){
+  const c=aiCostCents(m);
+  if(c<1) return "about "+(c<0.38?"¼":c<0.63?"½":"¾")+"¢";
+  return "about "+Math.round(c)+"¢";
+}
 function aiReady(ai){ return !!(ai&&ai[ai.provider]&&ai[ai.provider].set); }
 function aiWhen(at){
   const d=new Date(at); if(isNaN(d)) return "";
@@ -4160,8 +4177,9 @@ function openAISettings(from){
   aiSheet(`
     <div style="font-weight:700;font-size:15px;margin-bottom:6px">AI for Analyze</div>
     <div class="hint" style="margin-bottom:10px">The Analyze screen asks this AI for deeper advice. It always shows you what gets sent first.</div>
-    ${row("claude","Claude","Anthropic's cloud. Uses your own API key; a few cents per ask.",
-      ai.claude.set?`Key ends in …${esc(ai.claude.tail)} · <a href="#" onclick="event.preventDefault();aiKeySheet()">Change</a>`:`<a href="#" onclick="event.preventDefault();aiKeySheet()">Add your API key</a>`)}
+    ${row("claude","Claude","Anthropic's cloud. Uses your own API key, billed per ask.",
+      (ai.claude.set?`Key ends in …${esc(ai.claude.tail)} · <a href="#" onclick="event.preventDefault();aiKeySheet()">Change</a>`:`<a href="#" onclick="event.preventDefault();aiKeySheet()">Add your API key</a>`)
+      +`<br>Model: ${esc(aiModel(ai.claude.model).name)}, ${aiCostLabel(aiModel(ai.claude.model))} per ask · <a href="#" onclick="event.preventDefault();aiModelSheet()">Change</a>`)}
     ${row("hermes","Hermes","Your own computer, over Tailscale or home Wi-Fi. The computer has to be on.",
       ai.hermes.set?`${esc(ai.hermes.url)} · <a href="#" onclick="event.preventDefault();aiHermesSheet()">Change</a>`:`<a href="#" onclick="event.preventDefault();aiHermesSheet()">Set up Hermes</a>`)}
     <div style="display:flex;justify-content:space-between;margin-top:6px"><button class="btn ghost" style="width:auto" onclick="aiFrom==='analyze'?analyzeBudget():openSettings()">← Back</button><button class="btn ghost" style="width:auto" onclick="closeSheet()">Close</button></div>`);
@@ -4172,11 +4190,30 @@ function aiPick(p){
   if(ai&&!aiReady(ai)){ if(p==="hermes") aiHermesSheet(); else aiKeySheet(); return; }
   openAISettings();
 }
+// Claude model picker, with a rough cost per Analyze next to each
+function aiModelSheet(){
+  const ai=aiInfo(); if(!ai) return;
+  const cur=aiModel(ai.claude.model).id;
+  aiSheet(`
+    <div style="font-weight:700;font-size:15px;margin-bottom:6px">Claude model</div>
+    <div class="hint" style="margin-bottom:10px">Used for every Claude answer in Ledger.</div>
+    ${AI_MODELS.map(m=>`
+      <button style="display:flex;justify-content:space-between;align-items:center;gap:8px;text-align:left" onclick="aiPickModel('${m.id}')">
+        <span><b>${m.name}</b> · ${aiCostLabel(m)} per ask<br><span class="hint">${m.sub}</span></span>
+        <span class="${cur===m.id?"g":"d"}" style="white-space:nowrap">${cur===m.id?"✓ In use":"Use"}</span>
+      </button>`).join("")}
+    <div class="hint" style="margin-top:8px">Costs are estimates for a typical Analyze (about ${AI_TYP_IN.toLocaleString()} tokens sent, ${AI_TYP_OUT.toLocaleString()} back) at Anthropic's API prices: ${AI_MODELS.map(m=>`${m.name} $${m.inP}/$${m.outP}`).join(", ")} per million tokens in/out. A bigger budget or a longer think costs a bit more.</div>
+    <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn ghost" style="width:auto" onclick="openAISettings()">← Back</button></div>`);
+}
+function aiPickModel(id){
+  try{ window.Android.aiSetModel(id); }catch(e){}
+  banner="Claude model: "+aiModel(id).name; openAISettings(); render();
+}
 function aiKeySheet(err){
   const ai=aiInfo(); if(!ai) return;
   aiSheet(`
     <div style="font-weight:700;font-size:15px;margin-bottom:8px">Claude API key</div>
-    <div style="font-size:13px;line-height:1.5">Ledger asks Claude with your own Anthropic API key, so each answer is billed to your Anthropic account (usually a few cents). Make a key at console.anthropic.com under API keys.</div>
+    <div style="font-size:13px;line-height:1.5">Ledger asks Claude with your own Anthropic API key, so each answer is billed to your Anthropic account (from under a cent with Haiku to about 10¢ with Opus). Make a key at console.anthropic.com under API keys.</div>
     <div class="hint" style="margin-top:8px">The key is encrypted and stays on this phone. It isn't in Ledger's backups or snapshots, and Ledger never shows it again.</div>
     ${ai.claude.set?`<div style="font-size:13px;margin-top:10px">Saved key ends in <b>…${esc(ai.claude.tail)}</b>.</div>`:""}
     <label class="fld" style="margin-top:10px"><span>${ai.claude.set?"Replace with a new key":"API key"}</span>
@@ -4269,7 +4306,7 @@ function aiConfirmSheet(){
     <div style="font-weight:700;font-size:15px;margin-bottom:8px">Send your budget to ${who}?</div>
     <div style="font-size:13px;line-height:1.5">${who} gets:</div>
     <ul style="font-size:13px;line-height:1.5;margin:6px 0 0 18px;padding:0">${aiSendList().map(x=>`<li>${x}</li>`).join("")}</ul>
-    <div class="hint" style="margin-top:8px">No account numbers, paystubs or notes. ${who==="Hermes"?`Goes to ${esc(ai.hermes.url)} on your own computer.`:"Billed to your Anthropic account, usually a few cents."}</div>
+    <div class="hint" style="margin-top:8px">No account numbers, paystubs or notes. ${who==="Hermes"?`Goes to ${esc(ai.hermes.url)} on your own computer.`:`Uses ${esc(aiModel(ai.claude.model).name)}. Billed to your Anthropic account, ${aiCostLabel(aiModel(ai.claude.model))} (estimate).`}</div>
     <div style="display:flex;gap:8px;margin-top:14px">
       <button class="btn ghost" style="flex:1" onclick="analyzeBudget()">Cancel</button>
       <button class="btn" style="flex:1" onclick="aiSend()">Send</button>

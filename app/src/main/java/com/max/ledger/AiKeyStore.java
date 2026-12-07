@@ -58,6 +58,10 @@ final class AiKeyStore {
     }
     void setProvider(String p) { prefs().edit().putString("provider", "hermes".equals(p) ? "hermes" : "claude").commit(); }
 
+    /** Claude model for Analyze. No saved choice (or one that's no longer offered) means Haiku. */
+    String claudeModel() { return ClaudeAdvisor.validModel(prefs().getString("claudeModel", "")); }
+    void setClaudeModel(String m) { prefs().edit().putString("claudeModel", ClaudeAdvisor.validModel(m)).commit(); }
+
     String hermesUrl() { return prefs().getString("hermesUrl", ""); }
     void setHermes(String url, String key) {
         SharedPreferences.Editor e = prefs().edit().putString("hermesUrl", url);

@@ -22,7 +22,14 @@ import java.util.stream.Collectors;
  */
 final class ClaudeAdvisor {
 
-    static final String MODEL = "claude-opus-5-5";
+    // Models offered in Claude settings. Haiku is the default: about 40 times cheaper than Opus per Analyze.
+    static final String HAIKU = "claude-haiku-5-5", SONNET = "claude-sonnet-5-5", OPUS = "claude-opus-5-5";
+    static final String DEFAULT_MODEL = HAIKU;
+
+    /** The model if it's one Ledger offers, otherwise the default. */
+    static String validModel(String m) {
+        return HAIKU.equals(m) || SONNET.equals(m) || OPUS.equals(m) ? m : DEFAULT_MODEL;
+    }
 
     static final String SYSTEM =
             "You are a practical personal budgeting coach inside a phone budgeting app called Ledger. "
@@ -44,13 +51,16 @@ final class ClaudeAdvisor {
         Result(boolean ok, String text) { this.ok = ok; this.text = text; }
     }
 
-    static Result ask(String apiKey, String budgetJson) {
+    static Result ask(String apiKey, String budgetJson, String model) {
+        final String useModel = validModel(model);
         AnthropicClient client = AnthropicOkHttpClient.builder().apiKey(apiKey).build();
         try {
             MessageCreateParams params = MessageCreateParams.builder()
-                    .model(MODEL)
+                    .model(useModel)
                     .maxTokens(16000L)
                     .system(SYSTEM)
+                    // Haiku 5.5, Sonnet 5.5 and Opus 5.5 all accept effort and think adaptively
+                    // when no thinking setting is sent, so one request shape fits all three.
                     .outputConfig(OutputConfig.builder().effort(OutputConfig.Effort.MEDIUM).build())
                     .addUserMessage("Here is my budget. What should I change?\n\n" + budgetJson)
                     .build();
@@ -67,7 +77,7 @@ final class ClaudeAdvisor {
         } catch (UnauthorizedException e) {
             return new Result(false, "Claude didn't accept the API key. Check it under Claude settings and try again.");
         } catch (PermissionDeniedException e) {
-            return new Result(false, "This API key isn't allowed to use " + MODEL + ".");
+            return new Result(false, "This API key isn't allowed to use " + useModel + ".");
         } catch (RateLimitException e) {
             return new Result(false, "Too many requests right now. Wait a minute and try again.");
         } catch (BadRequestException e) {

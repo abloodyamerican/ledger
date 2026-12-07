@@ -1455,7 +1455,7 @@ public class MainActivity extends Activity {
                 boolean c = ks.has(AiKeyStore.CLAUDE), h = ks.has(AiKeyStore.HERMES);
                 return new JSONObject().put("provider", ks.provider())
                         .put("claude", new JSONObject().put("set", c).put("tail", c ? ks.tail(AiKeyStore.CLAUDE) : "")
-                                .put("model", ClaudeAdvisor.MODEL))
+                                .put("model", ks.claudeModel()))
                         .put("hermes", new JSONObject().put("set", h && !ks.hermesUrl().isEmpty())
                                 .put("tail", h ? ks.tail(AiKeyStore.HERMES) : "").put("url", ks.hermesUrl()))
                         .toString();
@@ -1465,6 +1465,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void aiSetProvider(String p) {
             new AiKeyStore(MainActivity.this).setProvider(p);
+        }
+
+        /** Picks the Claude model for Analyze (Haiku, Sonnet or Opus 5.5). */
+        @JavascriptInterface
+        public void aiSetModel(String m) {
+            new AiKeyStore(MainActivity.this).setClaudeModel(m);
         }
 
         /** Saves the Claude key (encrypted, this phone only). False if it doesn't look like an Anthropic key. */
@@ -1621,6 +1627,7 @@ public class MainActivity extends Activity {
             final boolean hermes = "hermes".equals(ks.provider());
             final String key = ks.getSecret(hermes ? AiKeyStore.HERMES : AiKeyStore.CLAUDE);
             final String url = ks.hermesUrl();
+            final String model = ks.claudeModel();
             if (key == null || (hermes && url.isEmpty())) {
                 aiReply(false, hermes ? "Hermes isn't set up yet." : "No Claude API key saved yet.");
                 return;
@@ -1629,7 +1636,7 @@ public class MainActivity extends Activity {
             final String json = budgetJson == null ? "{}" : budgetJson;
             aiExec.execute(() -> {
                 try {
-                    ClaudeAdvisor.Result r = hermes ? HermesAdvisor.ask(url, key, json) : ClaudeAdvisor.ask(key, json);
+                    ClaudeAdvisor.Result r = hermes ? HermesAdvisor.ask(url, key, json) : ClaudeAdvisor.ask(key, json, model);
                     aiReply(r.ok, r.text);
                 } finally {
                     aiBusy = false;
