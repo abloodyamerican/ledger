@@ -326,7 +326,7 @@ function migrate(d){
     // the cycle being closed: the month you started early, if you did, else last calendar month
     const closing=d.cycleKey&&d.cycleKey>d.monthKey?d.cycleKey:d.monthKey;
     try{ saveMonthSnap(d,monthSnapshot(d,closing,"calendar")); }catch(e){}
-    d.monthly=d.monthly.map(b=>({...b,paid:false,schedAmt:0,schedDate:""}));
+    d.monthly=d.monthly.map(b=>({...b,paid:false,paidPart:0,schedAmt:0,schedDate:""}));
     // last month's auto-added annual bills don't carry into the new month
     d.monthly=d.monthly.filter(b=>!b.fromAnnual||b.forMonth===mk);
     const carried=carryRollover(d,closing);
@@ -549,6 +549,18 @@ function payAmt(b){
   if(Number(b.amt||0)>0) return Number(b.amt);
   return recommendPay(b);
 }
+// Part of this cycle's bill already paid without ticking it (an early payment, e.g. moving
+// money to a card). paidPart resets with the month; a ticked bill counts as fully paid.
+function billPaidPart(b){ return b.paid?payAmt(b):Math.round(Math.min(payAmt(b),Math.max(0,Number(b.paidPart)||0))*100)/100; }
+function billLeft(b){ return b.paid?0:Math.round(Math.max(0,payAmt(b)-(Number(b.paidPart)||0))*100)/100; }
+// the monthly bill that pays a card: the one sharing its balance link (else one with the same name)
+function cardBill(cc){
+  if(!cc) return null;
+  const m=S.monthly.filter(b=>!b.fromAnnual);
+  if(cc.link){ const b=m.find(b=>b.link===cc.link); if(b) return b; }
+  const nm=String(cc.name||"").trim().toLowerCase();
+  return nm?m.find(b=>!b.link&&String(b.name||"").trim().toLowerCase()===nm)||null:null;
+}
 function recPanel(){ const el=document.getElementById("recPanel"); if(el) el.innerHTML=recPanelHTML(); }
 // Account/card picker used by budget categories — "spends from" default.
 function acctPickerHTML(){
@@ -676,7 +688,7 @@ function recPanelHTML(){
 function calc(){
   const eff=b=>payAmt(b);
   const mTotal=S.monthly.reduce((s,b)=>s+eff(b),0);
-  const mLeft=S.monthly.filter(b=>!b.paid).reduce((s,b)=>s+eff(b),0);
+  const mLeft=S.monthly.filter(b=>!b.paid).reduce((s,b)=>s+billLeft(b),0);
   const mDebt=S.monthly.reduce((s,b)=>s+(b.debt||0),0);
   // annual bills for this calendar year: paid ones that already rolled to next year still count
   const yNow=String(new Date().getFullYear());
@@ -710,7 +722,7 @@ function calc(){
     d.setHours(0,0,0,0);
     return {bill:b,when:d};
   }).filter(x=>x.when<=payday).map(x=>x.bill):[];
-  const dueBeforeTotal=dueBefore.reduce((s,b)=>s+eff(b),0);
+  const dueBeforeTotal=dueBefore.reduce((s,b)=>s+(b.paid?eff(b):billLeft(b)),0);
   // per-job estimates — ranges (min=base/lowest rate, max=highest rate), OT excluded from budget
   const now2=new Date(); const yr=now2.getFullYear(), mo=now2.getMonth();
   const isOT=r=>/\bot\b|over ?time/i.test(r.name||"");
@@ -827,7 +839,7 @@ function calc(){
 // ---------- notifications ----------
 // an autopay bill on or past its due date: ask if it went through, or say it didn't
 function apAlert(k,b,on){
-  const d=apDue(k,b), amt=fmt(k==="annual"?b.amt:payAmt(b));
+  const d=apDue(k,b), amt=fmt(k==="annual"?b.amt:billLeft(b));
   return b.apNo===d
     ?{key:"apno-"+b.id+"-"+d,title:"Autopay didn't go through",body:`${b.name} — ${amt} (due the ${on}) still needs paying`}
     :{key:"ap-"+b.id+"-"+d,title:"Did autopay go through?",body:`${b.name} — ${amt} was due the ${on}. Did autopay go through?`};
@@ -846,8 +858,8 @@ function collectAlerts(){
     const diff=dayDiff(dd,now);
     const on=ord(dd.getDate());
     if(b.autopay&&diff<=0){ out.push(apAlert("monthly",b,on)); return; }
-    if(diff>=0&&diff<=st.dueDays) out.push({key:"bill-"+b.id,title:"Bill due "+(diff===0?"today":"in "+diff+" day"+(diff>1?"s":"")),body:`${b.name} — ${fmt(payAmt(b))} due the ${on}`});
-    else if(diff<0) out.push({key:"late-"+b.id,title:"Bill overdue",body:`${b.name} was due the ${on} — ${fmt(payAmt(b))}`});
+    if(diff>=0&&diff<=st.dueDays) out.push({key:"bill-"+b.id,title:"Bill due "+(diff===0?"today":"in "+diff+" day"+(diff>1?"s":"")),body:`${b.name} — ${fmt(billLeft(b))} due the ${on}`});
+    else if(diff<0) out.push({key:"late-"+b.id,title:"Bill overdue",body:`${b.name} was due the ${on} — ${fmt(billLeft(b))}`});
   });
   S.annual.filter(b=>!b.paid&&b.date).forEach(b=>{
     const dd=new Date(b.date+"T12:00"); dd.setHours(0,0,0,0);
@@ -882,8 +894,9 @@ function buildSchedule(){
     for(let k=0;k<=2;k++){
       if(k===0&&x.paid) continue;
       const due=billDateIn(x,new Date(cyc.getFullYear(),cyc.getMonth()+k,1)); due.setHours(0,0,0,0);
-      remind(due,x.autopay?"Autopay":"Bill due",x.name+" — "+fmt(payAmt(x)));
-      if(x.autopay){ const nx=new Date(due); nx.setDate(nx.getDate()+1); push(nx,"Did autopay go through?",x.name+" — "+fmt(payAmt(x))+". Open Ledger to confirm"); }
+      const amt=k===0?billLeft(x):payAmt(x);
+      remind(due,x.autopay?"Autopay":"Bill due",x.name+" — "+fmt(amt));
+      if(x.autopay){ const nx=new Date(due); nx.setDate(nx.getDate()+1); push(nx,"Did autopay go through?",x.name+" — "+fmt(amt)+". Open Ledger to confirm"); }
     }
   });
   S.annual.filter(x=>!x.paid&&x.date).forEach(x=>{
@@ -964,12 +977,12 @@ function syncAnnualPaid(key,id){
 function togglePaid(key,id){
   checkpoint();
   const item=S[key].find(x=>x.id===id);
-  S[key]=S[key].map(x=>x.id===id?{...x,paid:!x.paid}:x);
+  S[key]=S[key].map(x=>x.id===id?(x.paid?{...x,paid:false,paidPart:0}:{...x,paid:true}):x);
   syncAnnualPaid(key,id);
-  addLog({name:item.name,action:item.paid?"unpaid":"paid",delta:item.paid?0:-payAmt(item),cat:key});
+  addLog({name:item.name,action:item.paid?"unpaid":"paid",delta:item.paid?0:-(key==="monthly"?billLeft(item):payAmt(item)),cat:key});
   persist(); checkAlerts(); render();
 }
-function resetMonthBills(){ if(confirm("Uncheck all monthly bills?")){ checkpoint(); S.monthly=S.monthly.map(b=>({...b,paid:false})); persist(); render(); } }
+function resetMonthBills(){ if(confirm("Uncheck all monthly bills?")){ checkpoint(); S.monthly=S.monthly.map(b=>({...b,paid:false,paidPart:0})); persist(); render(); } }
 // ----- month navigation on the bills view -----
 // Advancing rolls every monthly bill to unpaid for the new cycle and bumps the label.
 // It's a checkpointed action, so "previous month" is just undo — but we also give an
@@ -983,7 +996,7 @@ function advanceMonth(){
   // the cycle being closed, and the month the new one stands for
   const closing=liveCycleKey();
   saveMonthSnap(S,monthSnapshot(S,closing,"early"));
-  S.monthly=S.monthly.map(b=>({...b,paid:false,schedAmt:0,schedDate:""}));
+  S.monthly=S.monthly.map(b=>({...b,paid:false,paidPart:0,schedAmt:0,schedDate:""}));
   // auto-added annual bills from the old month don't carry forward
   S.monthly=S.monthly.filter(b=>!b.fromAnnual);
   carryRollover(S,closing);
@@ -1124,9 +1137,9 @@ function renderAutopayAsk(){
     return `<div style="padding:10px 0;border-bottom:1px solid var(--line)">
       <div style="display:flex;justify-content:space-between;gap:8px">
         <span style="font-weight:600;font-size:14px">${esc(b.name)}</span>
-        <span class="mono" style="font-weight:600">${fmt(r.k==="annual"?b.amt:payAmt(b))}</span>
+        <span class="mono" style="font-weight:600">${fmt(r.k==="annual"?b.amt:billLeft(b))}</span>
       </div>
-      <div class="hint">Due ${due}${b.acct?" · from "+esc(b.acct):""}</div>
+      <div class="hint">Due ${due}${b.acct?" · from "+esc(b.acct):""}${r.k==="monthly"&&billPaidPart(b)>0?" · "+fmt(billPaidPart(b))+" paid early":""}</div>
       <div style="display:flex;gap:8px;margin-top:8px">
         <button class="cbtn on" style="flex:1" onclick="apAnswer('${r.k}',${r.id},'yes')">Yes, it went through</button>
         <button class="cbtn" style="flex:1;color:var(--red)" onclick="apAnswer('${r.k}',${r.id},'no')">No</button>
@@ -1155,7 +1168,7 @@ function apAnswer(k,id,ans){
       checkpoint();
       S[k]=S[k].map(x=>x.id===id?{...x,paid:true,apNo:"",apLater:""}:x);
       syncAnnualPaid(k,id);
-      addLog({name:b.name,action:"paid (autopay)",delta:-(k==="annual"?Number(b.amt)||0:payAmt(b)),cat:k});
+      addLog({name:b.name,action:"paid (autopay)",delta:-(k==="annual"?Number(b.amt)||0:billLeft(b)),cat:k});
     } else if(ans==="no"){
       checkpoint();
       S[k]=S[k].map(x=>x.id===id?{...x,apNo:d,apLater:""}:x);
@@ -3546,7 +3559,7 @@ function openSpendChart(){
     ...(S.transport||[]).map(m=>({name:m.name,spent:m.spent,budget:m.budget,sec:"Transportation",color:"var(--amber)"})),
   ].filter(x=>x.spent>0).sort((a,b)=>b.spent-a.spent);
   const total=cats.reduce((s,x)=>s+x.spent,0);
-  const billsPaid=S.monthly.filter(b=>b.paid).reduce((s,b)=>s+payAmt(b),0);
+  const billsPaid=S.monthly.reduce((s,b)=>s+billPaidPart(b),0);
   const grand=total+billsPaid;
   const max=cats.length?cats[0].spent:0;
   const rows=cats.map(x=>{
@@ -4496,11 +4509,11 @@ function openAddMoney(){
 function pickBillToPay(kind){
   const bills=S[kind].filter(b=>!b.paid);
   if(!bills.length){ alert(kind==="monthly"?"No unpaid monthly bills.":"No unpaid annual bills."); openAddMenu(); return; }
-  subMenu("Which bill?",bills.map(b=>({label:esc(b.name)+" — "+fmt(kind==="monthly"?payAmt(b):b.amt),act:`payBillEntry('${kind}',${b.id})`})));
+  subMenu("Which bill?",bills.map(b=>({label:esc(b.name)+" — "+fmt(kind==="monthly"?billLeft(b):b.amt)+(kind==="monthly"&&billPaidPart(b)>0?" left":""),act:`payBillEntry('${kind}',${b.id})`})));
 }
 function payBillEntry(kind,id){
   const b=S[kind].find(x=>x.id===id);
-  const due=kind==="monthly"?payAmt(b):b.amt;
+  const due=kind==="monthly"?billLeft(b):b.amt;
   editing={tab:"paybill",kind,id};
   F={amt:due,from:"",markPaid:true};
   const preset=b.acct?(S.cash.find(a=>a.name===b.acct)||S.credit.find(c=>c.name===b.acct)):null;
@@ -4509,7 +4522,7 @@ function payBillEntry(kind,id){
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="menu" style="padding:16px">
         <div style="font-weight:700;font-size:15px;margin-bottom:4px">Pay ${esc(b.name)}</div>
-        <div class="hint" style="margin-bottom:12px">${kind==="monthly"?(b.due?"Due the "+ord(b.due):"No due date"):("Due "+fmtDate(b.date))}${b.debt>0?` · owes ${fmt(b.debt)}`:""}</div>
+        <div class="hint" style="margin-bottom:12px">${kind==="monthly"?(b.due?"Due the "+ord(b.due):"No due date"):("Due "+fmtDate(b.date))}${b.debt>0?` · owes ${fmt(b.debt)}`:""}${kind==="monthly"&&billPaidPart(b)>0?` · ${fmt(billPaidPart(b))} of ${fmt(payAmt(b))} already paid`:""}</div>
         ${fld("Amount","pbAmt","number",due,`enterkeyhint="done" onkeydown="if(event.key==='Enter'){event.preventDefault();savePayBill()}" oninput="fSetNum('amt',this.value)"`)}
         <label class="fld" style="margin:10px 0"><span>Pay from</span>
           <select onchange="F.from=this.value">
@@ -4552,6 +4565,7 @@ function savePayBill(){
     const nx={...x};
     if((nx.debt||0)>0){ nx.debt=Math.max(0,Math.round((nx.debt-amt)*100)/100); newDebt=nx.debt; }
     if(F.markPaid) nx.paid=true;
+    else if(kind==="monthly"&&!nx.paid) nx.paidPart=Math.round(((Number(nx.paidPart)||0)+amt)*100)/100;
     return nx;
   });
   if(F.markPaid) syncAnnualPaid(kind,id);
@@ -4563,40 +4577,64 @@ function savePayBill(){
   undoToast(`Paid ${b.name} · ${fmt(amt)}`);
 }
 // ---------- move money ----------
+// Between bank accounts, or from a bank account to a credit card. Money sent to a card is
+// a card payment: the card owes less, and that month's card bill counts it as paid early.
 function openMoveMoney(){
-  if(S.cash.length<2){ alert("You need at least two bank accounts to move money between."); openAddMenu(); return; }
+  if(!S.cash.length||(S.cash.length<2&&!S.credit.length)){ alert("You need two bank accounts, or a bank account and a credit card, to move money."); openAddMenu(); return; }
   subMenu("Move money from…",S.cash.map(a=>({label:esc(a.name)+" ("+fmt(a.amt)+")",act:`moveMoneyTo(${a.id})`})));
+}
+function mmCardHint(){
+  const el=document.getElementById("mmHint"); if(!el) return;
+  const [k,idRaw]=String(F.to||"").split(":");
+  if(k!=="credit"){ el.innerHTML=""; return; }
+  const cc=S.credit.find(x=>x.id===Number(idRaw)); if(!cc){ el.innerHTML=""; return; }
+  const b=cardBill(cc), amt=Number(F.amt||0);
+  let t=`Counts as a payment to ${esc(cc.name)}, not spending. It owes ${fmt(cc.debt)}.`;
+  if(!b) t+=" No monthly bill is linked to this card, so only the balance changes.";
+  else if(b.paid) t+=` This month's ${esc(b.name)} bill is already paid, so this just lowers the balance.`;
+  else {
+    const left=billLeft(b);
+    t+=` This month's bill: ${fmt(left)} left${b.due?", due the "+ord(b.due):""}.`;
+    if(amt>0) t+=amt>=left-0.005?" This pays it"+(amt-left>0.005?`, and the extra ${fmt(amt-left)} lowers the balance.`:"."):` It'll show as partly paid (${fmt(left-amt)} left).`;
+  }
+  el.innerHTML=t;
 }
 function moveMoneyTo(fromId){
   const from=S.cash.find(a=>a.id===fromId);
   const others=S.cash.filter(a=>a.id!==fromId);
   editing={tab:"move",fromId};
-  F={amt:0,toId:others[0].id};
+  F={amt:0,to:others.length?"cash:"+others[0].id:"credit:"+S.credit[0].id};
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="menu" style="padding:16px">
         <div style="font-weight:700;font-size:15px;margin-bottom:12px">Move money</div>
         <div class="krow"><div class="kl">From</div><div class="kv">${esc(from.name)} · ${fmt(from.amt)}</div></div>
         <label class="fld" style="margin:10px 0"><span>To</span>
-          <select onchange="F.toId=parseFloat(this.value)">
-            ${others.map(a=>`<option value="${a.id}">${esc(a.name)} (${fmt(a.amt)})</option>`).join("")}
+          <select id="mmTo" onchange="F.to=this.value;mmCardHint()">
+            ${others.length?`<optgroup label="Bank accounts">${others.map(a=>`<option value="cash:${a.id}">${esc(a.name)} (${fmt(a.amt)})</option>`).join("")}</optgroup>`:""}
+            ${S.credit.length?`<optgroup label="Pay a credit card">${S.credit.map(x=>`<option value="credit:${x.id}">${esc(x.name)} (owes ${fmt(x.debt)})</option>`).join("")}</optgroup>`:""}
           </select></label>
-        ${fld("Amount","mmAmt","number","",`enterkeyhint="done" onkeydown="if(event.key==='Enter'){event.preventDefault();saveMoveMoney()}" oninput="fSetNum('amt',this.value)" placeholder="0.00"`)}
+        ${fld("Amount","mmAmt","number","",`enterkeyhint="done" onkeydown="if(event.key==='Enter'){event.preventDefault();saveMoveMoney()}" oninput="fSetNum('amt',this.value);mmCardHint()" placeholder="0.00"`)}
+        <div class="hint" id="mmHint" style="margin-top:8px"></div>
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
           <button class="btn ghost" style="width:auto" onclick="openMoveMoney()">← Back</button>
           <button class="btn" style="width:auto" onclick="saveMoveMoney()">Move</button>
         </div>
       </div>
     </div>`;
+  mmCardHint();
   amtFocus("mmAmt");
 }
 function saveMoveMoney(){
-  const amt=Number(F.amt||0); if(!(amt>0)){ alert("Enter an amount."); return; }
-  checkpoint();
-  const fromId=editing.fromId, toId=F.toId;
-  const from=S.cash.find(a=>a.id===fromId), to=S.cash.find(a=>a.id===toId);
+  const amt=Math.round(Number(F.amt||0)*100)/100; if(!(amt>0)){ alert("Enter an amount."); return; }
+  const fromId=editing.fromId;
+  const [tk,tidRaw]=String(F.to||"").split(":"); const toId=Number(tidRaw);
+  const from=S.cash.find(a=>a.id===fromId);
+  if(tk==="credit") return payCardEarly(from,S.credit.find(x=>x.id===toId),amt);
+  const to=S.cash.find(a=>a.id===toId);
   if(!to){ alert("Choose a destination account."); return; }
   if(amt>from.amt && !confirm(`That's more than ${from.name} holds (${fmt(from.amt)}). Move anyway?`)) return;
+  checkpoint();
   S.cash=S.cash.map(a=>{
     if(a.id===fromId) return {...a,amt:Math.round((a.amt-amt)*100)/100};
     if(a.id===toId) return {...a,amt:Math.round((a.amt+amt)*100)/100};
@@ -4607,6 +4645,38 @@ function saveMoveMoney(){
   addLog({name:`${from.name} → ${to.name}`,action:"moved",delta:amt,cat:"cash"});
   persist(); checkAlerts(); closeSheet(); render();
   undoToast(`Moved ${fmt(amt)} to ${to.name}`);
+}
+// A bank → card payment. The bank goes down, the card (and its linked bill/Debt payoff
+// balance) goes down, and this month's card bill counts it: paid if it covers what's left,
+// otherwise partly paid. Anything over the bill only lowers the balance. Not spending.
+function payCardEarly(from,cc,amt){
+  if(!from||!cc){ alert("Choose a card to pay."); return; }
+  if(amt>from.amt && !confirm(`That's more than ${from.name} holds (${fmt(from.amt)}). Pay anyway?`)) return;
+  const owes=Math.round((Number(cc.debt)||0)*100)/100;
+  if(amt>owes+0.005 && !confirm(owes>0?`${cc.name} only owes ${fmt(owes)}. The extra ${fmt(amt-owes)} will show as a credit on the card. Pay anyway?`:`${cc.name} doesn't owe anything right now. Pay anyway? It'll show as a credit on the card.`)) return;
+  checkpoint();
+  const fromNew=Math.round((from.amt-amt)*100)/100;
+  S.cash=S.cash.map(a=>a.id===from.id?{...a,amt:fromNew}:a);
+  if(from.link) propagateLink(from.link,fromNew);
+  const nd=Math.round((owes-amt)*100)/100;
+  S.credit=S.credit.map(x=>x.id===cc.id?{...x,debt:nd}:x);
+  if(cc.link) propagateLink(cc.link,nd);
+  let note="";
+  const b=cardBill(cc);
+  if(b&&!b.paid){
+    const left=billLeft(b);
+    if(amt>=left-0.005){
+      S.monthly=S.monthly.map(x=>x.id===b.id?{...x,paid:true,paidPart:0,apNo:"",apLater:""}:x);
+      note=` · ${b.name} paid for this month`+(amt-left>0.005?`, extra ${fmt(amt-left)} off the balance`:"");
+    } else {
+      const part=Math.round(((Number(b.paidPart)||0)+amt)*100)/100;
+      S.monthly=S.monthly.map(x=>x.id===b.id?{...x,paidPart:part}:x);
+      note=` · ${b.name} partly paid, ${fmt(left-amt)} left`;
+    }
+  } else if(b&&b.paid) note=` · this month's bill was already paid`;
+  addLog({name:`${from.name} → ${cc.name}`,action:"card payment",delta:-amt,cat:"credit"});
+  persist(); checkAlerts(); closeSheet(); render();
+  undoToast(`Paid ${fmt(amt)} to ${cc.name}${note}`);
 }
 function addMoneyTo(id){
   editing={tab:"addmoney",id};
@@ -5790,7 +5860,7 @@ function jobsListHTML(c){
 
 function budgetTab(c){
   const dueList=c.dueBefore.map(b=>`<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--dim);padding:2px 0 2px 12px">
-    <span>${esc(b.name)}${b.autopay?' <span class="g">· autopay</span>':""} <span class="${billDaysLeft(b)<0&&!b.paid?"r":"d"}">(the ${ord(billDateIn(b,cycleStart(b.paid?1:0)).getDate())})</span></span><span class="mono">${fmt(c.eff(b))}</span></div>`).join("");
+    <span>${esc(b.name)}${b.autopay?' <span class="g">· autopay</span>':""} <span class="${billDaysLeft(b)<0&&!b.paid?"r":"d"}">(the ${ord(billDateIn(b,cycleStart(b.paid?1:0)).getDate())})</span></span><span class="mono">${fmt(b.paid?c.eff(b):billLeft(b))}</span></div>`).join("");
   const catRow=(key,m)=>{
     const pct=m.budget?(m.spent/m.budget)*100:0;
     return `<div style="margin-bottom:12px;cursor:pointer" onclick="openEdit('${key}',${m.id})">
@@ -5888,6 +5958,7 @@ function monthlyTab(c){
         <div class="name" style="${b.paid?"text-decoration:line-through;opacity:.55":""}">${esc(b.name)}${b.link?'<span class="lnk">⟲</span>':""}${b.acct?`<span class="chip">${esc(b.acct)}</span>`:""}${b.autopay?'<span class="chip g">Autopay</span>':""}</div>
         <div class="sub">${b.due?"Due "+monthShort()+" "+ord(billDateIn(b,viewBase).getDate()):"No due date"}${b.debt>0?` <span class="r">· owes ${fmt(b.debt)}</span>`:""}${(b.minAmt>0&&payAmt(b)-b.minAmt>0.005)?` <span class="d">· min ${fmt(b.minAmt)}</span>`:""}${(!(Number(b.amt||0)>0)&&!(b.schedAmt>0)&&b.minAmt>0)?' <span class="b">· recommended</span>':""}${b.fromAnnual?' <span class="chip">Annual</span>':""}</div>
         ${off===0?apFlagHTML("monthly",b):""}
+        ${off===0&&!b.paid&&billPaidPart(b)>0?`<div style="font-size:11px;color:var(--green);margin-top:2px">Paid ${fmt(billPaidPart(b))} early · ${fmt(billLeft(b))} left</div>`:""}
         ${b.schedAmt>0?`<div style="font-size:11px;color:var(--amber);margin-top:2px">⏱ Scheduled ${fmt(b.schedAmt)}${b.schedDate?" on "+fmtDate(b.schedDate):""}</div>`:""}
       </div>
       ${b.url?`<button class="btn ghost" style="padding:5px 9px;font-size:13px" onclick="openExt('${esc(b.url)}',event)">↗</button>`:""}
