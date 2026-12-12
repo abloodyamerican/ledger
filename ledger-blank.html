@@ -3185,7 +3185,45 @@ function parseReceipt(rows){
      ||/(?:ending in|ending|acct|account|card)\s*[#:]?\s*(?:[x*•.]{2,}\s*)?(\d{4})\b(?![.,]\d)/i.exec(alltxt)
      ||/[x*•]{3,}\s*(\d{4})\b(?![.,]\d)/i.exec(alltxt);
   if(m) out.card=(m[2]||m[1]);
+  const pay=rcPayHints(rows); out.last4s=pay.last4s; out.wallets=pay.wallets;
+  out.kind=rcStoreKind(out.merchant,rows);
   return out;
+}
+// How it was paid: every masked card/account number ("xxxx1234", "VISA 1234", "ending in 1234")
+// and any payment app named on the receipt (Venmo, Cash App, PayPal ...).
+const RC_WALLETS=[["venmo",/\bvenmo\b/i],["cash app",/\bcash\s*app\b|\bcashapp\b|\$cashtag/i],["paypal",/\bpay\s*pal\b/i],
+  ["apple pay",/\bapple\s*pay\b/i],["google pay",/\bgoogle\s*pay\b|\bg\s*pay\b/i],["samsung pay",/\bsamsung\s*pay\b/i],
+  ["zelle",/\bzelle\b/i],["chime",/\bchime\b/i],["klarna",/\bklarna\b/i],["afterpay",/\bafter\s*pay\b/i],["affirm",/\baffirm\b/i]];
+function rcPayHints(rows){
+  const txt=rows.join("\n"), last4s=[], wallets=[];
+  const add=d=>{ if(d&&!last4s.includes(d)) last4s.push(d); };
+  let m; const res=[/(?:visa|mastercard|master card|\bmc\b|amex|american express|discover|debit|credit|card)\b[^0-9\n]{0,14}[x*•.#\s]*(\d{4})\b(?![.,:\/]\d)/ig,
+    /(?:ending in|ending|acct|account|card\s*#?)\s*[#:]?\s*(?:[x*•.]{2,}\s*)?(\d{4})\b(?![.,:\/]\d)/ig,
+    /[x*•#]{3,}\s*-?\s*(\d{4})\b(?![.,:\/]\d)/ig];
+  res.forEach(re=>{ while((m=re.exec(txt))) add(m[1]); });
+  RC_WALLETS.forEach(([w,re])=>{ if(re.test(txt)) wallets.push(w); });
+  return {last4s,wallets};
+}
+// What kind of store, from its name first, then from tell-tale lines (gallons, Rx, tip ...).
+const RC_KINDS=[
+  ["gas",/\b(shell|exxon|mobil|bp|chevron|sunoco|circle k|quik ?trip|qt|speedway|wawa|sheetz|marathon|citgo|valero|texaco|racetrac|murphy usa|pilot|love'?s|casey'?s|gas|fuel)\b/i,/\b(gallons?|gal\b|unleaded|diesel|pump\s*#?\s*\d|price\/gal|fuel)/i],
+  ["pharmacy",/\b(cvs|walgreens|rite ?aid|pharmacy|drug ?store|urgent care|clinic|medical|dental|dentist|hospital|optometr|vision center)\b/i,/\b(rx\s*#|copay|co-pay|prescription|pharmacist)\b/i],
+  ["pets",/\b(petsmart|petco|pet supplies|chewy|animal hospital|veterinar|vet clinic|tractor supply)\b/i,/\b(veterinar|pet food|cat food|dog food|kitty litter)\b/i],
+  ["dining",/\b(mcdonald'?s|burger|wendy'?s|chick-?fil-?a|taco bell|subway|pizza|domino'?s|papa john'?s|starbucks|dunkin|cafe|coffee|grill|bbq|kitchen|chipotle|sonic|bojangles|zaxby'?s|cook ?out|waffle house|panera|ihop|denny'?s|applebee'?s|chili'?s|olive garden|kfc|popeyes|arby'?s|five guys|wingstop|restaurant|diner|bistro|tavern|bar & grill|sushi|doordash|uber ?eats|grubhub|dairy queen|jersey mike'?s|firehouse subs|culver'?s|whataburger|in-n-out|panda express)\b/i,/\b(server|table\s*#?\s*\d|guests?\b|gratuity|tip\b|dine ?in|take ?out|to go|drive ?thru)/i],
+  ["groceries",/\b(kroger|food lion|publix|aldi|lidl|harris teeter|whole foods|trader joe'?s|safeway|albertsons|h-?e-?b|meijer|wegmans|giant|stop & shop|piggly wiggly|ingles|winn-?dixie|sprouts|grocery|grocer|supermarket|food mart|market)\b/i,/\b(produce|grocery|deli|bakery|dairy|frozen|meat dept)\b/i],
+  ["auto",/\b(autozone|advance auto|o'?reilly|napa|jiffy lube|valvoline|firestone|pep boys|discount tire|tire|car wash|auto parts|midas|meineke)\b/i,/\b(oil change|wiper|tire rotation|brake)/i],
+  ["home",/\b(home depot|lowe'?s|menards|ace hardware|hardware|dollar general|dollar tree|family dollar|bed bath|ikea|at home)\b/i,null],
+  ["clothes",/\b(old navy|gap|h&m|ross|tj ?maxx|marshalls|kohl'?s|burlington|nike|adidas|foot locker|shoe)\b/i,null],
+  ["fun",/\b(gamestop|steam|playstation|xbox|nintendo|cinema|theat(er|re)|amc|regal|cinemark|bowling|arcade|best buy|barnes|books?)\b/i,null],
+  ["shopping",/\b(walmart|wal-mart|target|costco|bj'?s|amazon|big lots|five below)\b/i,null],
+];
+function rcStoreKind(merchant,rows){
+  const m=String(merchant||""), head=rows.slice(0,8).join(" ");
+  for(const [k,re] of RC_KINDS) if(re.test(m)) return k;
+  for(const [k,re] of RC_KINDS) if(re.test(head)) return k;
+  const all=rows.join(" ");
+  for(const [k,,re] of RC_KINDS) if(re&&re.test(all)) return k;
+  return "";
 }
 //SCAN-PARSERS-END
 
@@ -3193,10 +3231,16 @@ let scanCtx=null;
 function scanNorm(s){ return String(s||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim(); }
 function rcPhotoDrop(name){ try{ if(name&&window.Android&&typeof window.Android.receiptDelete==="function") window.Android.receiptDelete(name); }catch(e){} }
 function scanBack(){
-  const inSheet=scanCtx&&scanCtx.inSheet;
+  const inSheet=scanCtx&&scanCtx.inSheet, from=scanCtx&&scanCtx.fromExp;
   if(scanCtx&&scanCtx.photo&&!scanCtx.saved) rcPhotoDrop(scanCtx.photo);   // a scan you cancelled keeps no photo
   scanCtx=null;
+  if(from) return expenseEntry(from.cat,from.id,from);
   if(inSheet&&editing&&editing.tab==="stub"&&F) renderSheet(); else closeSheet();
+}
+// "Scan receipt" on Log expense: the category you came from stays picked
+function expScan(){
+  if(!editing||editing.tab!=="expense") return;
+  scanChooser("receipt",null,false,{cat:editing.cat,id:editing.id,payFrom:F.payFrom||""});
 }
 function openScanMenu(){
   subMenu("Scan what?",[
@@ -3212,8 +3256,8 @@ function scanPickJob(){
   subMenu("Which job?",jobs.map(j=>({label:esc(j.name)+(j.title?" — "+esc(j.title):""),act:`scanChooser('paystub',${j.id},false)`})));
 }
 function scanFromStub(){ scanChooser("paystub",editing.jobId,true); }
-function scanChooser(kind,jid,inSheet){
-  scanCtx={kind,jid,inSheet};
+function scanChooser(kind,jid,inSheet,fromExp){
+  scanCtx={kind,jid,inSheet,fromExp:fromExp||null};
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center">
       <div class="menu" style="padding:14px">
@@ -3434,6 +3478,44 @@ function scanMerge(i,oldName){
 }
 
 // ---- receipt: review, then log as an expense ----
+// Which of your budget categories fits this kind of store: by the category's name, in order.
+const RC_KIND_NAMES={
+  groceries:["grocer","food","supermarket"], dining:["dining","restaurant","eat","takeout","take out","fast food","food"],
+  gas:["gas","fuel"], pharmacy:["pharm","medic","rx","doctor","health"], pets:["pet","vet","cat","dog"],
+  auto:["car","auto","maint","repair","vehicle"], home:["household","home","house","hardware"], clothes:["cloth","apparel","shoe"],
+  fun:["fun","entertain","game","hobby"], shopping:["shopping","household","grocer","food"]};
+function rcSuggestCat(kind){
+  const names=RC_KIND_NAMES[kind]; if(!names) return null;
+  const order=kind==="gas"||kind==="auto"?["transport","misc","health"]:kind==="pharmacy"?["health","misc","transport"]:["misc","health","transport"];
+  for(const n of names) for(const k of order){
+    const it=(S[k]||[]).find(x=>!x.archived&&scanNorm(x.name).includes(n));
+    if(it) return {tgt:k+":"+it.id,name:it.name};
+  }
+  if(kind==="pharmacy"&&(S.health||[]).length){ const it=S.health.find(x=>x.hcat==="medical")||S.health[0]; return {tgt:"health:"+it.id,name:it.name}; }
+  return null;
+}
+// Which of your accounts paid: last 4 on the receipt = last 4 saved on an account or card,
+// or a payment app on the receipt (Venmo ...) = an account with that name.
+function rcFindPay(p){
+  for(const d of (p.last4s||(p.card?[p.card]:[]))){
+    const c=(S.credit||[]).find(x=>String(x.last4||"").replace(/\D/g,"")===d); if(c) return {ref:"credit:"+c.id,name:c.name,why:"card ending "+d};
+    const a=(S.cash||[]).find(x=>String(x.last4||"").replace(/\D/g,"")===d); if(a) return {ref:"cash:"+a.id,name:a.name,why:"ending "+d};
+  }
+  for(const w of (p.wallets||[])){
+    const wc=w.split(" ").join("");
+    const hit=(arr,k)=>{ const x=(arr||[]).find(x=>scanNorm(x.name).split(" ").join("").includes(wc)); return x?{ref:k+":"+x.id,name:x.name,why:titleCase(w)}:null; };
+    const f=hit(S.cash,"cash")||hit(S.credit,"credit"); if(f) return f;
+  }
+  return null;
+}
+// merchant memory: exact name first, then a saved name that starts the same ("Walmart" ~ "Walmart Supercenter")
+function rcMemory(merchant){
+  const map=S.scanMap||{}, k=scanNorm(merchant); if(!k) return {};
+  if(map[k]) return map[k];
+  const first=k.split(" ")[0]; if(first.length<4) return {};
+  const hit=Object.keys(map).find(x=>x.split(" ")[0]===first);
+  return hit?map[hit]:{};
+}
 function rcPhotoData(name,thumb){
   try{ if(name&&window.Android&&typeof window.Android.receiptPhoto==="function"){ const d=window.Android.receiptPhoto(name,!!thumb); return d&&d.startsWith("data:image/")?d:""; } }catch(e){}
   return "";
@@ -3441,7 +3523,12 @@ function rcPhotoData(name,thumb){
 function scanReceiptReview(rows,photo){
   const p=parseReceipt(rows);
   S.scanMap=S.scanMap||{};
-  const mem=S.scanMap[scanNorm(p.merchant)]||{};
+  const from=scanCtx&&scanCtx.fromExp||null;      // opened from Log expense: that category stays picked
+  const mem=rcMemory(p.merchant);
+  const sug=mem.tgt?null:rcSuggestCat(p.kind);
+  const pick=from?from.cat+":"+from.id:(mem.tgt||(sug&&sug.tgt)||"");
+  const alt=from?(mem.tgt&&mem.tgt!==pick?{tgt:mem.tgt,name:rcTgtName(mem.tgt),why:"used last time"}:(sug&&sug.tgt!==pick?{...sug,why:"looks like "+p.kind}:null)):null;
+  const found=rcFindPay(p);
   const opts=[];
   const grp=(label,kind,arr)=>{ if(arr&&arr.length) opts.push(`<optgroup label="${label}">${arr.map(x=>`<option value="${kind}:${x.id}" ${mem.tgt===kind+":"+x.id?"selected":""}>${esc(x.name)}</option>`).join("")}</optgroup>`); };
   grp("Misc","misc",S.misc); grp("Health","health",S.health); grp("Transportation","transport",S.transport);
@@ -3449,7 +3536,11 @@ function scanReceiptReview(rows,photo){
   if(!opts.length){ alert("Add a budget category or account first."); scanBack(); return; }
   const today=ymd(new Date());
   const date=p.date&&p.date<=today?p.date:"";
-  scanCtx={kind:"receipt",rows,card:p.card,photo:photo||"",refund:!!p.refund};
+  const card=found&&found.why.indexOf("ending")>=0?found.why.slice(-4):(p.card||(p.last4s||[])[0]||"");
+  scanCtx={kind:"receipt",rows,card,photo:photo||"",refund:!!p.refund,fromExp:from,found};
+  const payHint=found?`<span style="color:var(--green)">receipt shows ${esc(found.why)} → ${esc(found.name)}</span>`
+    :(p.last4s&&p.last4s.length)?`receipt shows ending ${esc(p.last4s.join(", "))}, no account has that Last 4 yet`
+    :(p.wallets&&p.wallets.length)?`receipt shows ${esc(p.wallets.map(titleCase).join(", "))}, no account by that name`:"";
   const img=photo?rcPhotoData(photo,false):"";
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center"><div class="menu" style="padding:16px;max-height:90vh;overflow:auto">
@@ -3461,8 +3552,9 @@ function scanReceiptReview(rows,photo){
       ${fld(p.refund?"Refund amount":"Amount","rcAmt","number",p.total==null?"":p.total,'placeholder="0.00"')}
       ${fld("Tax (optional)","rcTax","number",p.tax==null?"":p.tax,'placeholder="0.00"')}
       ${fld("Date","rcDate","date",date,"")}
-      <label class="fld" style="margin-bottom:10px"><span>Category / account</span><select id="rcCat" onchange="scanCatChange()">${opts.join("")}</select></label>
-      <label class="fld" style="margin-bottom:10px" id="rcPayWrap"><span>Paid from (optional)${p.card?` — receipt shows card ending ${esc(p.card)}`:""}</span>
+      <label class="fld" style="margin-bottom:${alt?4:10}px"><span>Category / account${!from&&!mem.tgt&&sug?` — looks like ${esc(p.kind)}`:""}</span><select id="rcCat" onchange="scanCatChange()">${opts.join("")}</select></label>
+      ${alt?`<div class="hint" id="rcAlt" style="margin-bottom:10px">Receipt ${esc(alt.why)}: <b>${esc(alt.name)}</b> <button class="btn ghost" style="width:auto;padding:3px 10px;margin-left:6px" onclick="rcUseAlt('${alt.tgt}')">Use it</button></div>`:""}
+      <label class="fld" style="margin-bottom:10px" id="rcPayWrap"><span>Paid from (optional)${payHint?" — "+payHint:""}</span>
         <select id="rcPay">
           <option value="">— don't deduct from an account —</option>
           ${S.cash.length?`<optgroup label="Bank accounts">${S.cash.map(a=>`<option value="cash:${a.id}">${esc(a.name)} (${fmt(a.amt)})</option>`).join("")}</optgroup>`:""}
@@ -3475,8 +3567,15 @@ function scanReceiptReview(rows,photo){
         <button class="btn" style="width:auto" onclick="scanReceiptSave()">Log</button>
       </div>
     </div></div>`;
-  if(mem.tgt){ const c=document.getElementById("rcCat"); if(c) c.value=mem.tgt; }
-  scanCatChange(mem.pay);
+  if(pick){ const c=document.getElementById("rcCat"); if(c&&[...c.options].some(o=>o.value===pick)) c.value=pick; }
+  scanCatChange(found?found.ref:(from&&from.payFrom!==undefined?from.payFrom:mem.pay));
+}
+function rcTgtName(t){ const [k,id]=String(t).split(":"); const it=(S[k]||[]).find(x=>x.id===Number(id)); return it?it.name:""; }
+function rcUseAlt(t){
+  const c=document.getElementById("rcCat"); if(!c) return;
+  const keep=document.getElementById("rcPay")?document.getElementById("rcPay").value:"";
+  c.value=t; const a=document.getElementById("rcAlt"); if(a) a.style.display="none";
+  const f=scanCtx&&scanCtx.found; scanCatChange(f?f.ref:keep);
 }
 function scanCatChange(prefPay){
   const c=document.getElementById("rcCat"), pw=document.getElementById("rcPayWrap"), pay=document.getElementById("rcPay");
@@ -3486,7 +3585,8 @@ function scanCatChange(prefPay){
   if(pw) pw.style.display=budget?"":"none";
   if(budget&&pay){
     let v=typeof prefPay==="string"?prefPay:"";
-    if(!v){ const it=(S[kind]||[]).find(x=>x.id===Number(id)); if(it&&it.acct&&acctName(it.acct)) v=it.acct; }
+    if(!v&&scanCtx&&scanCtx.found) v=scanCtx.found.ref;          // the receipt says how it was paid
+    if(!v){ const it=(S[kind]||[]).find(x=>x.id===Number(id)); const src=syncSource(it); if(src) v=src.ref; else if(it&&it.acct&&acctName(it.acct)) v=it.acct; }
     pay.value=v||"";
   }
 }
@@ -4415,7 +4515,7 @@ function expenseTarget(cat){
   subMenu("Choose "+({misc:"category",health:"category",transport:"category",cash:"account",credit:"card"}[cat]),
     arr.map(x=>({label:esc(x.name),act:`expenseEntry('${cat}',${x.id})`})));
 }
-function expenseEntry(cat,id){
+function expenseEntry(cat,id,back){
   const nameList=(S.expenseNames||[]).slice().sort((a,b)=>a.localeCompare(b));
   editing={tab:"expense",cat,id};
   F={name:"",amt:0,payFrom:""};
@@ -4427,6 +4527,7 @@ function expenseEntry(cat,id){
     if(src) F.payFrom=src.ref;
     else if(item&&item.acct&&acctName(item.acct)) F.payFrom=item.acct;
   }
+  if(back&&back.payFrom!==undefined) F.payFrom=back.payFrom;   // back from a cancelled scan: keep your Paid from pick
   const payFromHTML=isBudgetItem?`
         <label class="fld" style="margin-bottom:10px"><span>Paid from${F.payFrom?" (assigned)":" (optional)"}</span>
           <select onchange="F.payFrom=this.value">
@@ -4437,7 +4538,10 @@ function expenseEntry(cat,id){
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="menu" style="padding:16px">
-        <div style="font-weight:700;font-size:15px;margin-bottom:12px">Log expense</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px">
+          <div style="font-weight:700;font-size:15px">Log expense</div>
+          <button class="btn" style="width:auto;padding:6px 12px" onclick="expScan()">🧾 Scan receipt</button>
+        </div>
         <label class="fld" style="margin-bottom:10px"><span>Expense name</span>
           <select id="expName" onchange="expNameSel(this.value)">
             <option value="">—</option>
