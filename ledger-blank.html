@@ -14,7 +14,9 @@
     --sans:'Avenir Next','Segoe UI',system-ui,sans-serif;
   }
   *{margin:0;padding:0;box-sizing:border-box}
-  body{background:var(--bg);color:var(--text);font-family:var(--sans);padding-bottom:calc(100px + env(safe-area-inset-bottom,0px));-webkit-tap-highlight-color:transparent}
+  /* never let the page scroll sideways (a wide row would also push pop-up sheets off the right edge) */
+  html{overflow-x:hidden}
+  body{overflow-x:clip;max-width:100%;background:var(--bg);color:var(--text);font-family:var(--sans);padding-bottom:calc(100px + env(safe-area-inset-bottom,0px));-webkit-tap-highlight-color:transparent}
   .hdr{padding:calc(44px + env(safe-area-inset-top,0px)) 16px 12px;border-bottom:1px solid var(--line)}
   .eyebrow{font-size:11px;letter-spacing:2px;text-transform:uppercase;color:var(--dim)}
   .stats{display:flex;gap:18px;flex-wrap:wrap;margin-top:10px}
@@ -31,7 +33,7 @@
   .chk{width:30px;height:30px;border-radius:8px;border:1.5px solid var(--dim);background:transparent;color:var(--green);font-size:15px;flex-shrink:0;position:relative}
   .chk::after{content:"";position:absolute;inset:-8px}
   .chk.on{border-color:var(--green);background:rgba(94,234,160,.15)}
-  .name{font-weight:600;font-size:14px}
+  .name{font-weight:600;font-size:14px;overflow-wrap:break-word}
   .sub{font-size:11px;color:var(--dim);margin-top:2px}
   .amt{font-family:var(--mono);font-weight:600;font-size:15px}
   .chip{font-size:10px;color:var(--blue);margin-left:6px;border:1px solid var(--line);border-radius:4px;padding:1px 5px;white-space:nowrap}
@@ -55,9 +57,11 @@
   .fld span{font-size:10px;text-transform:uppercase;letter-spacing:1px;color:var(--dim)}
   .fab{position:fixed;bottom:calc(30px + env(safe-area-inset-bottom,0px));right:20px;width:56px;height:56px;border-radius:28px;background:var(--blue);color:#0C0F14;font-size:30px;border:none;box-shadow:0 4px 20px rgba(111,168,255,.4);font-weight:700;z-index:5;display:flex;align-items:center;justify-content:center;line-height:1}
   .fab2{position:fixed;bottom:calc(30px + env(safe-area-inset-bottom,0px));right:88px;height:56px;border-radius:28px;padding:0 18px;background:var(--panel2);color:var(--text);font-size:13px;font-weight:700;border:1px solid var(--line);z-index:5}
-  .overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;z-index:10}
-  .sheet{background:var(--panel);border-top:1px solid var(--line);border-radius:16px 16px 0 0;padding:20px 16px calc(40px + env(safe-area-inset-bottom,0px));width:100%;max-height:80vh;overflow-y:auto}
-  .sheet.centered{border:1px solid var(--line);border-radius:16px;width:min(460px,94vw);max-height:82vh;margin:auto}
+  .overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;z-index:10;overflow-x:hidden}
+  .sheet{background:var(--panel);border-top:1px solid var(--line);border-radius:16px 16px 0 0;padding:20px 16px calc(40px + env(safe-area-inset-bottom,0px));width:100%;max-width:100%;max-height:80vh;overflow-y:auto;overflow-x:hidden;overflow-wrap:break-word}
+  .sheet.centered{border:1px solid var(--line);border-radius:16px;width:min(460px,calc(100% - 16px));max-height:82vh;margin:auto}
+  .sheet .frm>*,.sheet input,.sheet select,.sheet textarea,.sheet button{max-width:100%}
+  .sheet input,.sheet select,.sheet textarea{min-width:0}
   .sheet h3{font-size:16px;margin-bottom:16px}
   .frm{display:flex;flex-wrap:wrap;gap:12px}
   .banner{margin:10px 16px 0;padding:8px 12px;background:rgba(111,168,255,.1);border:1px solid var(--blue);border-radius:8px;font-size:12px;color:var(--blue);cursor:pointer}
@@ -85,10 +89,10 @@
   .ubrow{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)}
   .ubin{width:120px;text-align:right}
   .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(100px + env(safe-area-inset-bottom,0px));z-index:60;display:flex;align-items:center;gap:14px;
-    background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px 10px 16px;box-shadow:0 6px 24px rgba(0,0,0,.35);font-size:13px;max-width:92vw}
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px 10px 16px;box-shadow:0 6px 24px rgba(0,0,0,.35);font-size:13px;max-width:calc(100% - 24px)}
   .toast span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .toast button{background:transparent;border:none;color:var(--blue);font-weight:700;font-size:14px;padding:8px 6px;min-height:40px}
-  .menu{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(320px,88vw);padding:8px;margin:auto;max-height:82vh;overflow-y:auto}
+  .menu{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(320px,calc(100% - 24px));max-width:100%;padding:8px;margin:auto;max-height:82vh;overflow-y:auto;overflow-x:hidden;overflow-wrap:break-word}
   .menu button{display:block;width:100%;text-align:left;background:none;border:none;color:var(--text);font-family:var(--sans);font-size:15px;font-weight:600;padding:13px 12px;border-bottom:1px solid var(--line)}
   .menu button:last-child{border-bottom:none}
   .menu button.cbtn{display:block;text-align:center;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--dim);font-size:13px;padding:9px 6px}
@@ -115,7 +119,7 @@
   .stbar .lbl{font-size:11px;color:var(--dim)}
   .stbar .net{font-size:18px;font-weight:700}
   @media (min-width:700px){
-    .sheet.centered.stubsheet{width:min(940px,96vw)}
+    .sheet.centered.stubsheet{width:min(940px,calc(100% - 16px))}
     .strow.wide{display:grid;grid-template-columns:minmax(150px,1fr) 3fr;gap:10px;align-items:end}
     .strow.wide .sthead{margin-bottom:0}
     .stg.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
@@ -2384,11 +2388,11 @@ function renderSheet(){
         <div class="frm">${body}</div>
         ${adjHtml}
         <div style="display:flex;gap:10px;margin-top:20px;justify-content:space-between;flex-wrap:wrap">
-          <div style="display:flex;gap:8px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
             ${editing.item?'<button class="btn danger" onclick="delSheet()">Delete</button>':""}
             ${editing.item&&t!=="stub"?`<button class="btn ghost" onclick="openItemHistoryFor('${t}',${F.id})">History</button>`:""}
           </div>
-          <div style="display:flex;gap:8px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-left:auto">
             <button class="btn ghost" onclick="tryCloseSheet()">Cancel</button>
             <button class="btn" onclick="saveSheet()">${t==="stub"?"Save stub":"Save"}</button>
           </div>
@@ -5777,7 +5781,7 @@ function openSchedule(jid){
   const est=scheduleGross(j);
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
-      <div class="menu" style="width:min(460px,94vw);max-height:86vh;overflow-y:auto;padding:18px">
+      <div class="menu" style="width:min(460px,calc(100% - 16px));max-height:86vh;overflow-y:auto;padding:18px">
         <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
           <div style="font-weight:700;font-size:15px">Schedule ${ii('schedule')}</div>
         </div>
@@ -5832,7 +5836,7 @@ function openJobEdit(jid){
     </div>`).join("");
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
-      <div class="menu" style="width:min(460px,94vw);max-height:86vh;overflow-y:auto;padding:18px">
+      <div class="menu" style="width:min(460px,calc(100% - 16px));max-height:86vh;overflow-y:auto;padding:18px">
         <h3 style="margin-bottom:14px">Edit job</h3>
         <div class="frm" style="margin-bottom:12px">
           ${fld("Company name","je_name","text",j.name,`oninput="jobField(${j.id},'name',this.value)"`)}
@@ -6163,7 +6167,7 @@ function debtTab(c){
     const m=x.debt*(x.apr||0)/100/12;
     return `<div class="row-item" style="border-left:3px solid ${x.apr>20?"var(--red)":x.apr>0?"var(--amber)":"var(--green)"}" onclick="openEdit('${x.kind}',${x.id})">
       ${debtSort==="payoff"?`<div class="mono d" style="font-size:18px;font-weight:700;width:24px">${i+1}</div>`:""}
-      <div style="flex:1">
+      <div style="flex:1;min-width:0">
         <div class="name">${esc(x.name)}${x.last4?` <span class="mono d" style="font-size:11px">••${esc(x.last4)}</span>`:""}${x.link?'<span class="lnk">⟲</span>':""}<span class="chip">${x.type}</span>${apOnDebt(x)?'<span class="chip g">Autopay</span>':""}${x.hcat?`<span class="chip p">${esc(titleCase(x.hcat))}</span>`:""}</div>
         <div class="sub">${x.apr||0}% APR${m>0.01?` <span class="a">· ~${fmt(m)}/mo interest</span>`:""}${debtSort==="payoff"&&quickWin(x)?' <span class="g">· quick win</span>':""}${x.note?" · "+esc(x.note):""}</div>
       </div>
@@ -6219,7 +6223,7 @@ function accountsTab(c){
   const ast=autoStatus();
   const cashRow=a=>`
     <div class="row-item" style="justify-content:space-between" onclick="openEdit('cash',${a.id})">
-      <div>
+      <div style="min-width:0;flex:1">
         <div class="name">${esc(a.name)}${a.last4?` <span class="mono d" style="font-size:11px">${a.l4type==="card"?"Card":"Acct"} ••${esc(a.last4)}</span>`:""}${a.link?'<span class="lnk">⟲</span>':""}${autoChip(ast,"cash",a)}</div>
         ${(a.tag||a.apy>0)?`<div style="font-size:11px" class="b">${esc(a.tag||"")}${(a.tag&&a.apy>0)?" · ":""}${a.apy>0?`<span class="g">${a.apy}% APY</span>`:""}</div>`:""}
       </div>
@@ -6236,9 +6240,9 @@ function accountsTab(c){
   const ccRows=S.credit.map(x=>{
     const util=x.limit?(x.debt/x.limit)*100:0;
     return `<div class="card" style="padding:12px;margin-bottom:8px;cursor:pointer" onclick="openEdit('credit',${x.id})">
-      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
-        <div class="name">${esc(x.name)}${x.last4?` <span class="mono d" style="font-size:11px">••${esc(x.last4)}</span>`:""}${x.link?'<span class="lnk">⟲</span>':""}${autoChip(ast,"credit",x)}<span class="mono ${x.apr>20?"r":"d"}" style="font-size:11px;margin-left:6px">${x.apr}% APR</span></div>
-        <div style="display:flex;align-items:center;gap:8px">${x.url?`<button class="btn ghost" style="padding:4px 8px;font-size:12px" onclick="openExt('${esc(x.url)}',event)">↗</button>`:""}<div class="mono" style="font-size:13px"><span class="${x.debt>0?"r":"g"}" style="font-weight:600">${fmt(x.debt)}</span><span class="d"> / ${fmtShort(x.limit)}</span></div></div>
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:6px 10px;flex-wrap:wrap;margin-bottom:6px">
+        <div class="name" style="min-width:0;flex:1 1 140px">${esc(x.name)}${x.last4?` <span class="mono d" style="font-size:11px">••${esc(x.last4)}</span>`:""}${x.link?'<span class="lnk">⟲</span>':""}${autoChip(ast,"credit",x)}<span class="mono ${x.apr>20?"r":"d"}" style="font-size:11px;margin-left:6px">${x.apr}% APR</span></div>
+        <div style="display:flex;align-items:center;gap:8px;margin-left:auto">${x.url?`<button class="btn ghost" style="padding:4px 8px;font-size:12px" onclick="openExt('${esc(x.url)}',event)">↗</button>`:""}<div class="mono" style="font-size:13px"><span class="${x.debt>0?"r":"g"}" style="font-weight:600">${fmt(x.debt)}</span><span class="d"> / ${fmtShort(x.limit)}</span></div></div>
       </div>
       ${bar(util,util>60?"var(--red)":util>30?"var(--amber)":"var(--green)")}
       ${x.note?`<div class="hint" style="margin-top:5px">${esc(x.note)}</div>`:""}
