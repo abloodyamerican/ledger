@@ -84,6 +84,11 @@ check("moved: the automatic reading's layout, taught by saving its own guess", (
   assert.deepEqual(F.earnings.find(e => e.name === "Shift Premium").cur, 40);
   assert.deepEqual(F.deductions.find(d => d.name === "401k Plan").erCur, 50.9);
 });
+check("moved, and one column's heading couldn't be read", () => {
+  const a = open(); teachOdd(a); a.run("saveStub()");
+  const boxes = draw("odd-words-moved"); boxes.splice(boxes.findIndex(b => b.t === "Now"), 1);
+  const F = again(a).scan(900, boxes); assert.deepEqual(lines(F, "taxes", ["cur", "ytd"])["US Treasury"], [151.25, 3561.35]);
+});
 check("smudged line names still land on your lines", () => {
   const a = open(); teachOdd(a); a.run("saveStub()");
   const F = again(a).scan(900, draw("odd-words", { misread: [["US Treasury", "US Treasvry"], ["Savings Plan", "Savlngs Plan"]] }));

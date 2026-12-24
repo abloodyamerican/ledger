@@ -3922,6 +3922,13 @@ function tplRead(tpl,R,place){
     const cols=T.cols.map(c=>{ const o=hr&&hr.got[c.k]?hr.got[c.k].x1-s*c.h1:off; return {k:c.k,x1:o+s*c.x1,xc:o+s*c.xc}; }).sort((a,b)=>a.x1-b.x1);
     let gap=1e9; cols.forEach((c,i)=>{ if(i) gap=Math.min(gap,c.x1-cols[i-1].x1); });
     const tol=Math.max(mh*1.2,Math.min(mh*5,gap*0.5));
+    // one heading couldn't be read and its figures aren't where they used to be: they're the column nobody else claims
+    const lost=hr?T.cols.filter(c=>c.h&&!hr.got[c.k]):[];
+    if(lost.length===1){
+      const x=cols.find(c=>c.k===lost[0].k), others=cols.filter(c=>c!==x), figs=segs.filter(g=>strong.includes(g.ri)&&!used.has(g.id)&&row0(g)).flatMap(g=>g.nums.filter(n=>n.num)), near=c=>n=>tplSegCol(n,c)<=tol;
+      const free=figs.filter(n=>!others.some(c=>near(c)(n))), m=tplMed(free.map(n=>n.x1));
+      if(free.length>1&&!free.some(near(x))&&free.filter(n=>Math.abs(n.x1-m)<mh*1.5).length===free.length){ x.x1=m; x.xc=tplMed(free.map(n=>(n.x0+n.x1)/2)); cols.sort((a,b)=>a.x1-b.x1); }
+    }
     const deal=nums=>{ const pairs=[], out={}, tk=new Set();
       nums.forEach(c=>{ if(c.num) cols.forEach(x=>{ const q=tplSegCol(c,x); if(q<=tol) pairs.push({c,k:x.k,q}); }); });
       pairs.sort((a,b)=>a.q-b.q).forEach(p=>{ if(out[p.k]||tk.has(p.c.id)) return; out[p.k]=p.c; tk.add(p.c.id); }); return out; };
