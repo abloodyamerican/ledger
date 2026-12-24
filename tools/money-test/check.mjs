@@ -336,5 +336,42 @@ check("data: every tab and sheet draws without NaN, undefined or Invalid Date", 
   for (const s of ["safeInfo()", "openRebalance()", "analyzeBudget()", "openPlanNext()", "openPastMonths()", "openPastMonths('2026-11')", "openSpendChart()", "openUpdateBalances()", "openLateAsk(true)", "openEdit('annual',3)", "openEdit('monthly',11)", "openEdit('credit',1)", "openEdit('invest',6)", "openEdit('cash',1)", "openEdit('invest',null)", "openEdit('annual',null)", "openAddMenu()", "openSnapshot()"]) { a.run("closeSheet();" + s); look("sheetHost", s); }
 });
 
+// ---------- extra this month ----------
+const month = () => ({ cash: [{ id: 1, name: "Checking", amt: 2000, minKeep: 100 }, { id: 2, name: "Rainy Day", amt: 5000, savings: true }], misc: [{ id: 8, name: "Food", budget: 300, spent: 100 }], credit: [{ id: 5, name: "Store Card", debt: 1500, limit: 2500, apr: 27 }], invest: [{ id: 6, name: "Fund", amt: 10 }] });
+const rent = { id: 3, name: "Rent", amt: 700, due: 1, paid: true }, power = { id: 4, name: "Power", amt: 80, due: 20 };
+check("extra: cash you have now, less everything it has to cover", () => {
+  // Dec 12, paid the 11th, next check the 25th: 2000 - 100 kept - 200 food - 80 power
+  const a = open({ ...month(), monthly: [rent, power], jobs: [job([stub("2026-12-11")])] }, "2026-12-12"), x = a.get("extraCash(calc())");
+  near(x.now, 1620); near(x.income, 1280); assert.equal(x.checks.length, 1);
+  near(x.month, 1620 + 1280 - 700, "January rent comes out before the Jan 8 check"); near(x.amt, 1620);
+  near(x.now, a.get("calc().afterBills"), "same as Safe till payday");
+});
+check("extra: never more than the month can spare, and never below zero", () => {
+  const big = { ...rent, amt: 2500 }, j = [job([stub("2026-12-11")])];
+  const x = open({ ...month(), monthly: [big, power], jobs: j }, "2026-12-12").get("extraCash(calc())"); near(x.month, 400); near(x.amt, 400);
+  const a = open({ ...month(), monthly: [{ ...rent, amt: 4000 }, power], jobs: j }, "2026-12-12"); assert.equal(a.get("extraCash(calc()).amt"), 0);
+  a.run("setTab('invest')"); assert(a.html("app").includes("$1,100.00 more than you have"));
+});
+check("extra: late bills, bills with no due day and archived jobs", () => {
+  const d = { ...month(), monthly: [rent, power, { id: 9, name: "Loose", amt: 50 }], late: [{ id: 5, bill: 3, name: "Old", amt: 30, from: "2026-11", due: "" }] }, now = job([stub("2026-12-11")]);
+  near(open({ ...d, jobs: [now] }, "2026-12-12").get("extraCash(calc()).now"), 1540);
+  const left = { ...job([stub("2026-12-04")]), id: 2, archived: true };
+  near(open({ ...d, jobs: [now, left] }, "2026-12-12").get("extraCash(calc()).income"), 1280, "no more checks from a job you left");
+  near(open({ ...d, jobs: [] }, "2026-12-12").get("extraCash(calc()).now"), 1540, "no job: bills to the end of the month");
+});
+check("extra: a check that's in isn't counted as coming too", () => {
+  const d = { ...month(), monthly: [rent, power] }, f = (stubs, day) => open({ ...d, jobs: [job(stubs)] }, day).get("extraCash(calc())");
+  near(f([stub("2026-12-11"), stub("2026-12-23")], "2026-12-24").income, 0, "early deposit with its stub in");
+  near(f([stub("2026-12-11")], "2026-12-25").income, 0, "payday itself"); near(f([stub("2026-12-11")], "2026-12-24").income, 1280);
+});
+check("extra: shown on Debt and Investments, and fills the plan", () => {
+  const a = open({ ...month(), monthly: [rent, power], jobs: [job([stub("2026-12-11")])] }, "2026-12-12");
+  a.run("setTab('invest')"); assert(/Extra you have this month[\s\S]{0,200}\$1,620\.00/.test(a.html("app"))); assert(a.html("app").includes("once your Dec 25 check is in"));
+  a.run("setTab('debt')"); assert(/Extra you have this month[\s\S]{0,200}\$1,620\.00/.test(a.html("app"))); assert(a.html("app").includes("setPayoff('extra',1620)"));
+  a.run("setPayoff('extra',1620)"); assert(!a.html("app").includes("Use $1,620")); a.run("setPayoff('extra',1700)"); assert(a.html("app").includes("$80.00 more than you have right now"));
+  for (const s of ["name", "section"]) { a.run(`setDebtSort('${s}')`); assert.equal(a.html("app").split("Extra you have this month").length, 2, s); }
+  a.run("extraInfo()"); assert(!/NaN|undefined|Invalid Date/.test(a.html("sheetHost"))); assert(a.html("sheetHost").includes("$2,200.00"));
+});
+
 console.log(failed ? `\n${failed} of ${ran} money checks FAILED` : `\n${ran} money checks passed`);
 process.exit(failed || !ran ? 1 : 0);
