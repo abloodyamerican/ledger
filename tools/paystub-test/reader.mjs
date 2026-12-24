@@ -66,14 +66,16 @@ export function photo(cells, how = {}) {
 }
 
 // The page needs a browser. This is just enough of one to load it and run a scan.
+// setNow() moves the clock while the app stays open; confirms holds every yes/no question it asked
 export function openLedger({ saved = null, today = "2026-11-25" } = {}) {
   const html = fs.readFileSync(PAGE, "utf8");
   const src = html.slice(html.indexOf("<script>") + 8, html.lastIndexOf("</script>"));
   const key = /const KEY = "([^"]+)"/.exec(html)[1];
-  const now = new Date(today + "T10:00:00").getTime();
+  const at = day => new Date(day.includes("T") ? day : day + "T10:00:00").getTime();
+  let now = at(today);
   class FakeDate extends Date { constructor(...a) { a.length ? super(...a) : super(now); } static now() { return now; } }
   const store = saved ? { [key]: JSON.stringify(saved) } : {};
-  const els = {}, alerts = [];
+  const els = {}, alerts = [], confirms = [];
   const el = id => ({ id, innerHTML: "", value: "", textContent: "", className: "", style: {}, dataset: {},
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     addEventListener() {}, setAttribute() {}, appendChild() {}, focus() {}, click() {}, select() {}, remove() {},
@@ -83,7 +85,7 @@ export function openLedger({ saved = null, today = "2026-11-25" } = {}) {
     localStorage: { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); }, removeItem: k => { delete store[k]; } },
     document: { getElementById: id => els[id] ||= el(id), querySelector: () => null, querySelectorAll: () => [],
       createElement: () => el(""), addEventListener() {}, body: el("body"), documentElement: el("html"), execCommand: () => true },
-    navigator: {}, alert: m => alerts.push(String(m)), confirm: () => true, scrollTo() {}, scrollY: 0, innerWidth: 400, innerHeight: 800,
+    navigator: {}, alert: m => alerts.push(String(m)), confirm: m => { confirms.push(String(m)); return true; }, scrollTo() {}, scrollY: 0, innerWidth: 400, innerHeight: 800,
     addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
     Android: { notify() {}, setSchedule() {}, autoBackup() {}, listBackups: () => "[]", bankStatus: () => "{}", scanDocument() {}, scanDocumentFor() {} },
   };
@@ -93,7 +95,9 @@ export function openLedger({ saved = null, today = "2026-11-25" } = {}) {
   const run = code => vm.runInContext(code, w);
   const plain = v => JSON.parse(JSON.stringify(v ?? null));
   return {
-    run, alerts,
+    run, alerts, confirms,
+    setNow(day) { now = at(day); },
+    saved: () => JSON.parse(store[key]),
     get: code => plain(run(code)),
     html: id => String(els[id]?.innerHTML ?? ""),
     read(boxes) {

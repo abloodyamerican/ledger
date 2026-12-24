@@ -159,6 +159,8 @@ const SEED = {
   receipts: [],
   spends: [],
   recurIgnore: [],
+  late: [],
+  notTwins: [],
 };
 
 // ---------- helpers ----------
@@ -258,7 +260,55 @@ const cycleAhead=()=>liveCycleKey()>monthKeyNow();
 // the date a "due on day N" bill falls on in the month starting at base (clamped to month end)
 function billDateIn(b,base){ return onDay(base.getFullYear(),base.getMonth(),b.due); }
 // days until this cycle's due date (negative = overdue)
-function billDaysLeft(b){ return dayDiff(billDateIn(b,cycleStart(0)),new Date()); }
+function billDaysLeft(b){ return dayDiff(billDueNow(b),new Date()); }
+// this cycle's due date: the one-off scheduled date when you set one with a scheduled amount
+const isDay=x=>typeof x==="string"&&/^\d{4}-\d\d-\d\d$/.test(x);
+function billDueNow(b){ return b.schedAmt>0&&isDay(b.schedDate)?new Date(b.schedDate+"T12:00"):billDateIn(b,cycleStart(0)); }
+// ---------- accounts and debts that sit in two lists ----------
+// A savings account can be on Accounts and on Investments, and a card has a bill that pays
+// it. A shared sync key makes them the same thing, so totals count each one once.
+function countOnce(list,seen){
+  return (list||[]).filter(x=>{ if(!x.link) return true; if(seen.has(x.link)) return false; seen.add(x.link); return true; });
+}
+// monthly bills that carry a balance of their own (not the bill side of a card or an account).
+// A key that matches nothing doesn't hide the debt.
+function ownLoans(d){
+  const seen=new Set(); [d.credit,d.cash,d.invest].forEach(l=>(l||[]).forEach(x=>{ if(x.link) seen.add(x.link); }));
+  return countOnce((d.monthly||[]).filter(b=>(Number(b.debt)||0)>0),seen);
+}
+function worth(d){
+  const sum=(a,f)=>c2((a||[]).reduce((t,x)=>t+(Number(x[f])||0),0));
+  const seen=new Set(), cash=sum(countOnce(d.cash,seen),"amt"), only=countOnce(d.invest,seen);
+  const twice=(d.invest||[]).filter(v=>!only.includes(v));
+  const cc=sum(countOnce(d.credit,new Set()),"debt"), loan=sum(ownLoans(d),"debt"), inv=sum(only,"amt");
+  return {cash,inv,twice,cc,loan,debt:c2(cc+loan),nw:c2(cash+inv-cc-loan)};
+}
+// Two entries that look like one account but have no shared key: same balance to the cent
+// and a word of the name in common. Ledger asks; it never links them by itself.
+const TWIN_SKIP=new Set(["savings","saving","checking","spending","account","bank","investment","investments","invest","the","card"]);
+function twinAccounts(){
+  const keys=new Set(S.cash.filter(a=>a.link).map(a=>a.link)), no=new Set(S.notTwins||[]), out=[];
+  const words=x=>scanNorm(x.name).split(" ").filter(w=>w.length>=3&&!TWIN_SKIP.has(w));
+  const flat=x=>scanNorm(x.name).replace(/ /g,"");
+  S.invest.forEach(v=>{
+    if(!(v.amt>0)||(v.link&&keys.has(v.link))) return;
+    const a=S.cash.find(a=>Math.abs(a.amt-v.amt)<0.005&&!no.has(a.id+"|"+v.id)&&(words(a).some(w=>flat(v).includes(w))||words(v).some(w=>flat(a).includes(w))));
+    if(a) out.push({a,v});
+  });
+  return out;
+}
+function twinAnswer(cid,vid,same){
+  const a=S.cash.find(x=>x.id===cid), v=S.invest.find(x=>x.id===vid); if(!a||!v) return;
+  checkpoint();
+  if(same){ const key=a.link||v.link||"same-"+Date.now(); S.cash=S.cash.map(x=>x.id===cid?{...x,link:key}:x); S.invest=S.invest.map(x=>x.id===vid?{...x,link:key}:x); }
+  else S.notTwins=[...(S.notTwins||[]),cid+"|"+vid].slice(-200);
+  persist(); render(true);
+}
+function twinHTML(){
+  return twinAccounts().map(({a,v})=>`<div class="card" style="border-color:var(--amber)">
+    <div style="font-size:13px;margin-bottom:8px"><b>${esc(a.name)}</b> (Accounts) and <b>${esc(v.name)}</b> (Investments) both show ${fmt(v.amt)}. Same account? If so, net worth should count it once.</div>
+    <div style="display:flex;gap:8px"><button class="btn" style="flex:1" onclick="twinAnswer(${a.id},${v.id},true)">Same account</button><button class="btn ghost" style="flex:1" onclick="twinAnswer(${a.id},${v.id},false)">Different</button></div></div>`).join("");
+}
 // ---------- month snapshots ----------
 // Each month close keeps a small record: spending by category, bills, balances, net worth
 // and income from that month's paystubs. About 1–2 KB a month.
@@ -272,9 +322,9 @@ function monthSnapshot(d,key,how){
   syncCatBudgets(d);
   const cats=[]; CARRY_CATS.forEach(k=>(d[k]||[]).forEach(m=>cats.push({k,id:m.id,n:m.name||"",b:c2(m.budget),s:c2(m.spent),ci:carryIn(m)})));
   const bills=(d.monthly||[]).map(b=>({id:b.id,n:b.name||"",a:c2(payAmt(b)),p:!!b.paid,an:b.fromAnnual?1:0}));
-  const cash=sum(d.cash,a=>a.amt), sav=sum((d.cash||[]).filter(a=>a.savings),a=>a.amt), inv=sum(d.invest,a=>a.amt);
-  const cc=sum(d.credit,c=>c.debt), loan=sum((d.monthly||[]).filter(b=>(b.debt||0)>0&&!b.link),b=>b.debt);
-  return {key,at:Date.now(),how,cats,bills,cash,sav,inv,debt:c2(cc+loan),nw:c2(cash+inv-cc-loan),inc:incomeFor(d,key)};
+  const w=worth(d), sav=sum((d.cash||[]).filter(a=>a.savings),a=>a.amt);
+  // v:2 = net worth counts each account once (older months counted some twice)
+  return {key,at:Date.now(),how,v:2,cats,bills,cash:w.cash,sav,inv:w.inv,debt:w.debt,nw:w.nw,inc:incomeFor(d,key)};
 }
 function saveMonthSnap(d,snap){
   const h=(Array.isArray(d.history)?d.history:[]).filter(x=>isObj(x)&&x.key!==snap.key);
@@ -282,16 +332,36 @@ function saveMonthSnap(d,snap){
   d.history=h.slice(-240);
 }
 // Paid annual bills come back unpaid for next year once their date has passed.
+// One with no date comes back unpaid when the calendar year changes.
 function rollAnnual(d){
   const t=today0(); let n=0;
   (d.annual||[]).forEach(ab=>{
-    if(ab.recur===false||!ab.paid||typeof ab.date!=="string") return;
+    if(!ab.paid) return;
+    if(!isDay(ab.date)){
+      if(!isDay(ab.paidOn)) ab.paidOn=ymd(t);
+      if(ab.recur!==false&&Number(ab.paidOn.slice(0,4))<t.getFullYear()){ ab.lastPaid=ab.paidOn; ab.paidOn=""; ab.paid=false; n++; }
+      return;
+    }
+    if(ab.recur===false) return;
     const [y,m,dd]=ab.date.split("-").map(Number); if(!y||!m||!dd) return;
     if(onDay(y,m-1,dd)>=t) return;
     let ny=y; while(onDay(ny,m-1,dd)<t&&ny<y+100) ny++;
     ab.lastPaid=ab.date; ab.date=ymd(onDay(ny,m-1,dd)); ab.paid=false; n++;
   });
   return n;
+}
+// ---------- bills left unpaid when a month closes ----------
+// They used to turn into next month's bill without a word. Now each one stays on a late
+// list, and in what's due, until you say it was paid, or that it didn't need paying.
+function collectLate(d,closing){
+  const base=new Date(closing+"-01T12:00"), out=[];
+  (d.monthly||[]).forEach(b=>{
+    const left=billLeft(b); if(b.paid||!(left>0)) return;
+    const due=b.schedAmt>0&&isDay(b.schedDate)?b.schedDate:b.due>0?ymd(billDateIn(b,base)):"";
+    out.push({id:Date.now()+Math.random(),bill:b.fromAnnual?0:b.id,annual:b.fromAnnual||0,name:String(b.name||""),amt:left,from:closing,due,auto:!!b.autopay});
+  });
+  d.late=[...(d.late||[]),...out].slice(-60);
+  return out.length;
 }
 const AP_NOTE=/auto\s*-?\s*pa(y|id|yment)/i;
 const LIST_KEYS=Object.keys(SEED).filter(k=>Array.isArray(SEED[k]));
@@ -301,7 +371,7 @@ function migrate(d){
   d={...base,...d};
   // damaged data: anything that should be a list but isn't becomes an empty list,
   // and junk entries inside lists are dropped, so render() can't crash on them
-  LIST_KEYS.forEach(k=>{ d[k]=!Array.isArray(d[k])?[]:k==="expenseNames"?d[k].filter(x=>typeof x==="string"):d[k].filter(isObj); });
+  LIST_KEYS.forEach(k=>{ d[k]=!Array.isArray(d[k])?[]:(k==="expenseNames"||k==="notTwins")?d[k].filter(x=>typeof x==="string"):d[k].filter(isObj); });
   d.settings={...base.settings,...(isObj(d.settings)?d.settings:{})};
   d.profile={...base.profile,...(isObj(d.profile)?d.profile:{})};
   if(!isObj(d.notified)) d.notified={};
@@ -313,7 +383,9 @@ function migrate(d){
   // Autopay switch. Bills from before it existed get it on when their note says autopay
   // (the note stays as it is); after that it's whatever you set.
   d.monthly.forEach(b=>{ b.autopay=b.autopay===undefined?AP_NOTE.test(String(b.note||"")):!!b.autopay; });
-  d.annual.forEach(b=>{ b.autopay=!!b.autopay; });
+  d.annual.forEach(b=>{ b.autopay=!!b.autopay; b.optional=!!b.optional; if(typeof b.date!=="string") b.date=""; });
+  d.late=d.late.filter(x=>Number(x.amt)>0);
+  if(d.payoff!==undefined&&!isObj(d.payoff)) delete d.payoff;
   if(!d.health) d.health=[];
   if(!d.transport) d.transport=[];
   if(d.healthYear===undefined) d.healthYear=0;
@@ -321,6 +393,12 @@ function migrate(d){
   if(d.viewMonthOffset===undefined) d.viewMonthOffset=0;
   cleanCarries(d);
   const mk=monthKeyNow();
+  // The phone's clock stepped back over a month edge (a time zone, or the clock was fixed).
+  // This month was already started, so hold its place instead of closing it again.
+  if(d.monthKey&&d.monthKey>mk){
+    if(d.monthKey===addMonthsKey(mk,1)&&!(d.cycleKey>=d.monthKey)) d.cycleKey=d.monthKey;
+    d.monthKey=mk;
+  }
   // "Start next month" tapped early already began this month's cycle, so the calendar
   // catching up must not reset it again (that wiped bills paid and spending logged since)
   const startedEarly=!!d.cycleKey&&d.cycleKey>=mk;
@@ -329,27 +407,33 @@ function migrate(d){
   } else if(d.monthKey && d.monthKey!==mk){
     // the cycle being closed: the month you started early, if you did, else last calendar month
     const closing=d.cycleKey&&d.cycleKey>d.monthKey?d.cycleKey:d.monthKey;
+    calcData=d;  // amounts come from the data being closed (nothing is loaded yet at start-up)
+    let unpaid=0;
     try{ saveMonthSnap(d,monthSnapshot(d,closing,"calendar")); }catch(e){}
+    try{ unpaid=collectLate(d,closing); }catch(e){}
+    calcData=null;
     d.monthly=d.monthly.map(b=>({...b,paid:false,paidPart:0,schedAmt:0,schedDate:""}));
     // last month's auto-added annual bills don't carry into the new month
     d.monthly=d.monthly.filter(b=>!b.fromAnnual||b.forMonth===mk);
     const carried=carryRollover(d,closing);
-    banner="New month — bills unchecked, spending budgets reset"+(carried?", overspending carried over":"");
+    banner="New month — bills unchecked, spending budgets reset"+(carried?", overspending carried over":"")+(unpaid?`. ${unpaid} unpaid bill${unpaid>1?"s":""} from ${monthNameOf(closing,{month:"long"})} kept on the Monthly tab`:"");
   }
   d.monthKey=mk;
   if(d.cycleKey&&!(d.cycleKey>mk)) delete d.cycleKey;  // calendar has caught up with the cycle
   rollAnnual(d);
+  keepRecs(d);
   ["misc","health","transport"].forEach(k=>(d[k]||[]).forEach(m=>{ if(m.sync!==undefined){ m.sync=!!m.sync; m.syncFrom=(Array.isArray(m.syncFrom)?m.syncFrom:[]).filter(r=>typeof r==="string"&&r); } }));
   syncCatBudgets(d);
   return d;
 }
 // An annual bill whose due date lands in the current month gets mirrored into the
 // monthly list for that month, so it shows up alongside everything else that's due.
+// Optional ones and ones with no date stay on the Annual tab.
 function syncAnnualToMonthly(){
   const mk=liveCycleKey();
   let added=0;
   (S.annual||[]).forEach(ab=>{
-    if(!ab.date||ab.date.slice(0,7)!==mk) return;
+    if(ab.optional||!isDay(ab.date)||ab.date.slice(0,7)!==mk) return;
     if(ab.noMirror===mk) return;  // you removed it from this month's bills
     const d=new Date(ab.date+"T12:00");
     const already=S.monthly.some(b=>b.fromAnnual===ab.id&&b.forMonth===mk);
@@ -359,6 +443,18 @@ function syncAnnualToMonthly(){
     added++;
   });
   if(added){ persist(); banner=`${added} annual bill${added>1?"s":""} added to this month's bills`; }
+}
+// An annual bill was edited: this month's copy follows it, or goes away if it's not due now.
+function annualToCopy(was,ab){
+  const mk=liveCycleKey(), here=isDay(ab.date)&&ab.date.slice(0,7)===mk&&!ab.optional;
+  if(was&&was.date!==ab.date) S.annual=S.annual.map(a=>a.id===ab.id?{...a,noMirror:""}:a);
+  S.monthly=S.monthly.filter(m=>m.fromAnnual!==ab.id||m.paid||here).map(m=>{
+    if(m.fromAnnual!==ab.id) return m;
+    const o={...m,name:ab.name,autopay:!!ab.autopay,url:ab.url||m.url||""};
+    if(here&&isDay(ab.date)) o.due=new Date(ab.date+"T12:00").getDate();
+    if(!was||Number(was.amt)!==Number(ab.amt)){ o.amt=ab.amt; o.minAmt=ab.amt; }
+    return o;
+  });
 }
 // ---------- load / save ----------
 // load() never throws and never overwrites unreadable data: a save that can't be read is
@@ -416,6 +512,7 @@ function trackUndo(cur){
 }
 function persist(){
   syncCatBudgets(S);
+  keepRecs(S);
   const cur=undoKey(S);
   trackUndo(cur);
   // the rebalance Undo/Keep bar only lasts until you change something else
@@ -512,39 +609,124 @@ function linkGroupValue(link,exceptId){
 const PAYOFF_TARGET=24;
 // A bill and a credit-card record can be linked (same balance). The APR may only be
 // filled in on one of them — resolve the real rate by checking the linked partner.
-function effectiveApr(b){
-  if(Number(b.apr||0)>0) return Number(b.apr);
+// The card's own rate wins, since that's the one that gets updated.
+let calcData=null;                       // set while a month is being closed during load
+const curData=()=>calcData||S||{};
+function effectiveApr(b,d){
+  d=d||curData();
   if(b.link){
     for(const k of ["credit","monthly"]){
-      const partner=(S[k]||[]).find(x=>x.link===b.link&&Number(x.apr||0)>0);
+      if(k==="monthly"&&Number(b.apr||0)>0) break;
+      const partner=(d[k]||[]).find(x=>x.link===b.link&&Number(x.apr||0)>0);
       if(partner) return Number(partner.apr);
     }
   }
   return Number(b.apr||0);
 }
+// "Don't pay early" on a debt (or on the bill or card it's linked to)
+function noEarlyPay(x,d){
+  d=d||curData();
+  return !!x.noEarly||(!!x.link&&["credit","monthly"].some(k=>(d[k]||[]).some(y=>y.link===x.link&&y.noEarly)));
+}
+function targetPay(debt,apr){
+  const r=apr/100/12;
+  return Math.ceil(r<=0?debt/PAYOFF_TARGET:debt*r/(1-Math.pow(1+r,-PAYOFF_TARGET)));
+}
+// The recommended payment is worked out once and kept (b.rec) while the balance falls.
+// Working it out again on every smaller balance made it shrink, so it never finished in time.
+// It's redone when the rate changes or the balance goes above where it started.
+function recFor(b,debt,apr){
+  const k=b.rec;
+  return isObj(k)&&Number(k.amt)>0&&Number(k.apr)===apr&&debt<=Number(k.debt)+0.005?Number(k.amt):targetPay(debt,apr);
+}
+function keepRecs(d){
+  (d.monthly||[]).forEach(b=>{
+    const debt=Number(b.debt)||0;
+    if(debt<=0){ if(b.rec) delete b.rec; return; }
+    const apr=effectiveApr(b,d), k=b.rec;
+    if(!isObj(k)||!(Number(k.amt)>0)||Number(k.apr)!==apr||debt>Number(k.debt)+0.005) b.rec={amt:targetPay(debt,apr),debt,apr};
+  });
+}
 function recommendPay(b){
   const min=Number(b.minAmt||0), debt=Number(b.debt||0), apr=effectiveApr(b);
   if(debt<=0) return min;
-  const r=apr/100/12;
-  let p;
-  if(r<=0) p=debt/PAYOFF_TARGET;
-  else p=debt*r/(1-Math.pow(1+r,-PAYOFF_TARGET));
-  p=Math.ceil(p);
-  return Math.max(min,p);
+  const owed=Math.ceil(c2(debt*(1+apr/1200)*100))/100;       // never more than what's left
+  if(noEarlyPay(b)&&min>0) return Math.min(min,owed);        // on its own schedule
+  return Math.min(Math.max(min,recFor(b,debt,apr)),owed);
 }
 // Months to clear a balance at a given payment (null = never / interest outruns payment)
 function payoffMonths(debt,apr,pay){
   debt=Number(debt||0); pay=Number(pay||0);
   if(debt<=0||pay<=0) return 0;
   const r=Number(apr||0)/100/12;
-  if(r<=0) return Math.ceil(debt/pay);
+  if(r<=0) return Math.ceil(debt/pay-1e-9);
   if(pay<=debt*r) return null;
-  return Math.ceil(-Math.log(1-debt*r/pay)/Math.log(1+r));
+  return Math.ceil(-Math.log(1-debt*r/pay)/Math.log(1+r)-1e-9);
 }
+// Interest until it's cleared, month by month (the last payment is only what's left)
 function totalInterest(debt,apr,pay){
   const n=payoffMonths(debt,apr,pay);
   if(n===null) return null;
-  return Math.max(0,pay*n-debt);
+  const r=Number(apr||0)/1200; let b=Number(debt||0), i=0;
+  for(let k=0;k<n&&b>0;k++){ const x=b*r; i+=x; b=Math.max(0,b+x-Number(pay)); }
+  return c2(i);
+}
+// ---------- payoff planner: one order, used by Debt, Rebalance and Analyze ----------
+const PAYOFF_GOALS={interest:"Save interest",score:"Credit score",small:"Smallest first"};
+function payoffRules(){
+  const p=isObj(S.payoff)?S.payoff:{};
+  return {goal:PAYOFF_GOALS[p.goal]?p.goal:"interest",extra:Math.max(0,c2(p.extra))};
+}
+function setPayoff(k,v){
+  checkpoint();
+  S.payoff={...payoffRules(),[k]:k==="extra"?Math.max(0,c2(parseFloat(v)||0)):v};
+  persist(); render(true);
+}
+// card usage to aim for: the same percentage as the "Card usage" alert in Settings
+const scoreTarget=()=>{ const t=Number(S.settings.ccPct)||0; return t>0&&t<100?t:30; };
+const overTarget=x=>x.kind==="credit"&&!x.noScore&&x.limit>0?Math.max(0,c2(x.debt-x.limit*scoreTarget()/100)):0;
+// what a bill costs in a normal month (without a one-off scheduled amount)
+const usualPay=b=>Number(b.amt||0)>0?Number(b.amt):recommendPay(b);
+// every debt once: cards, then loans that aren't the bill side of a card
+function debtList(){
+  const mk=(x,kind,b)=>({...x,kind,type:kind==="credit"?"Card":"Loan",key:kind+":"+x.id,debt:Number(x.debt)||0,
+    apr:effectiveApr(x),pay:b?usualPay(b):0,billId:b?b.id:null,lock:noEarlyPay(x)});
+  return [...countOnce(S.credit.filter(x=>x.debt>0),new Set()).map(x=>mk(x,"credit",cardBill(x))),
+    ...ownLoans(S).map(b=>mk(b,"monthly",b))];
+}
+// Highest rate first saves the most: an extra dollar on a 27% card beats one anywhere else.
+//  score: cards over the usage target first, the one that needs the least first
+//  small: smallest balance first
+// "Don't pay early" debts always go last and never get extra.
+function payoffCmp(goal){
+  const rate=(a,b)=>b.apr-a.apr||a.debt-b.debt;
+  return (a,b)=>{
+    if(!!a.lock!==!!b.lock) return a.lock?1:-1;
+    if(goal==="small") return a.debt-b.debt||rate(a,b);
+    if(goal==="score"){ const x=overTarget(a),y=overTarget(b); if((x>0)!==(y>0)) return x>0?-1:1; if(x>0&&x!==y) return x-y; }
+    return rate(a,b);
+  };
+}
+const payoffOrder=goal=>debtList().sort(payoffCmp(goal||payoffRules().goal));
+// Plays the order forward: every debt gets its usual payment, and the extra, plus payments
+// freed up by debts that are gone, goes to the first one in line.
+function payoffPlan(goal,extra){
+  const d=debtList(), cmp=payoffCmp(goal), pot0=c2(d.reduce((s,x)=>s+x.pay,0)+(Number(extra)||0));
+  if(!d.length||!(pot0>0)) return null;
+  let n=0, interest=0; const done={};
+  while(d.some(x=>x.debt>0.005)&&n<600){
+    n++;
+    d.forEach(x=>{ if(x.debt<=0) return; const i=x.debt*x.apr/1200; interest+=i; x.debt+=i; });
+    let pot=pot0;
+    d.forEach(x=>{ const p=Math.min(x.pay,x.debt); x.debt-=p; pot-=p; });
+    for(let g=0;g<d.length*2&&pot>0.005;g++){
+      const open=d.filter(x=>!x.lock&&x.debt>0.005).sort(cmp); if(!open.length) break;
+      const t=open[0], need=goal==="score"?overTarget(t):0, p=Math.min(pot,need>0?Math.min(need,t.debt):t.debt);
+      t.debt-=p; pot-=p;
+    }
+    d.forEach(x=>{ if(x.debt<=0.005){ x.debt=0; if(!done[x.key]) done[x.key]=n; } });
+  }
+  return {months:d.some(x=>x.debt>0.005)?null:n,interest:c2(interest),done};
 }
 // What this bill actually costs each month:
 // a scheduled one-off override wins, then your own budgeted number, then the recommendation.
@@ -665,9 +847,11 @@ function syncAdd(){
   l.push(next.ref); F.syncFrom=l; syncRerender();
 }
 function recPanelHTML(){
-  const debt=Number(F.debt||0), apr=effectiveApr(F), min=Number(F.minAmt||0);
+  // a rate you're typing right now counts before it's saved to the linked card
+  const typed=Number(F.apr||0)>0&&(!editing.item||Number(editing.item.apr||0)!==Number(F.apr)), B=typed?{...F,link:""}:F;
+  const debt=Number(F.debt||0), apr=effectiveApr(B), min=Number(F.minAmt||0);
   const aprFromLink=(Number(F.apr||0)===0 && apr>0);
-  const rec=recommendPay(F), using=payAmt(F);
+  const rec=recommendPay(B), using=payAmt(B);
   const src=F.schedAmt>0?"scheduled override":(Number(F.amt||0)>0?"your number":"recommended");
   if(debt<=0){
     if(min<=0) return "";
@@ -686,19 +870,75 @@ function recPanelHTML(){
     ${krow("Using ("+esc(src)+")",fmt(using),"b",true,true)}
     ${saved!==null&&saved>0.5?`<div class="hint" style="margin-top:6px">That saves about <b class="g">${fmt(saved)}</b> in interest versus paying the minimum.</div>`:""}
     ${aprFromLink?`<div class="hint" style="margin-top:6px;color:var(--blue)">Using ${apr}% APR from the linked card. Set it here too if you want it stored on this bill.</div>`:""}
-    <div class="hint" style="margin-top:6px">Recommendation clears the balance in about ${PAYOFF_TARGET} months. Leave your own number blank to use it.</div>
+    <div class="hint" style="margin-top:6px">${F.noEarly&&min>0?"This debt is set to Don't pay early, so the recommendation is just the normal payment.":`Recommendation clears the balance in about ${PAYOFF_TARGET} months, and stays the same while the balance falls. Leave your own number blank to use it.`}</div>
   </div>`;
+}
+// ---------- what's due before the next paycheck ----------
+// a pay stub dated on this payday, or up to 4 days before it (early deposit): it's in already
+function paidFor(j,d){
+  const e=new Date(d); e.setDate(e.getDate()-4); const from=ymd(e), to=ymd(d);
+  return (j.stubs||[]).some(s=>s&&isDay(s.payDate)&&s.payDate>=from&&s.payDate<=to);
+}
+// The paycheck you're waiting for. On payday itself, or once that check's stub is in, it's
+// the one after, so the bills it has to cover show up right away.
+function nextCheck(){
+  const t=today0(), out=[];
+  const walk=(anchor,freq,day2,j)=>{
+    let p=nextPaydayFreq(anchor,freq,day2), g=0;
+    while(p&&g++<4&&(dayDiff(p,t)===0||(j&&paidFor(j,p)))) p=paydayOnOrAfter(anchor,freq,day2,nextDay(p));
+    if(p) out.push(p);
+  };
+  S.jobs.filter(j=>!j.archived&&j.payAnchor).forEach(j=>walk(j.payAnchor,j.freq,j.payDay2,j));
+  if(!out.length&&S.payAnchor) walk(S.payAnchor,"biweekly",0,null);
+  return out.sort((a,b)=>a-b)[0]||null;
+}
+// Every payment due up to that day: late bills, this cycle's unpaid ones, next cycle's if
+// they come first, and annual bills with a date. Optional bills aren't in here.
+function dueUntil(end){
+  const out=[], cyc=cycleStart(0), day=d=>{ const x=new Date(d); x.setHours(0,0,0,0); return x; };
+  (S.late||[]).forEach(x=>out.push({name:x.name,when:isDay(x.due)?day(x.due+"T12:00"):null,amt:x.amt,late:true}));
+  if(!end) return out;
+  S.monthly.filter(b=>b.due>0).forEach(b=>{
+    if(!b.paid){ const w=day(billDueNow(b)); if(w<=end) out.push({name:b.name,auto:b.autopay,when:w,amt:billLeft(b),late:w<today0()}); }
+    if(b.fromAnnual) return;
+    for(let k=1;k<=2;k++){ const w=day(billDateIn(b,new Date(cyc.getFullYear(),cyc.getMonth()+k,1))); if(w<=end) out.push({name:b.name,auto:b.autopay,when:w,amt:usualPay(b)}); }
+  });
+  const from=new Date(cyc.getFullYear(),cyc.getMonth(),1);
+  S.annual.filter(b=>!b.paid&&!b.optional&&isDay(b.date)).forEach(b=>{
+    const w=day(b.date+"T12:00"), mk=b.date.slice(0,7);
+    if(w<from||w>end||b.noMirror===mk||S.monthly.some(m=>m.fromAnnual===b.id&&m.forMonth===mk)) return;
+    out.push({name:b.name,auto:b.autopay,when:w,amt:Number(b.amt)||0,annual:true});
+  });
+  return out.sort((a,b)=>(a.when||0)-(b.when||0));
+}
+// Money in an account a budget follows (its main one, not the backups) already has a job.
+// An account that also takes your paycheck or pays bills is your everyday one, so it's left in.
+function setAsideList(){
+  const seen=new Set(), out=[];
+  allCatsWithKey().forEach(({m})=>{
+    const ref=m.sync&&Array.isArray(m.syncFrom)?String(m.syncFrom[0]||""):"";
+    if(!ref.startsWith("cash:")||seen.has(ref)) return; seen.add(ref);
+    const a=S.cash.find(x=>"cash:"+x.id===ref); if(!a||a.savings) return;
+    if(S.monthly.some(b=>b.acct===a.name)||S.jobs.some(j=>!j.archived&&String(j.depositTo||"")===String(a.id))) return;
+    const amt=c2((Number(a.amt)||0)-(Number(a.minKeep)||0));
+    if(amt>0) out.push({name:a.name,cat:m.name,amt});
+  });
+  return out;
 }
 function calc(){
   const eff=b=>payAmt(b);
   const mTotal=S.monthly.reduce((s,b)=>s+eff(b),0);
   const mLeft=S.monthly.filter(b=>!b.paid).reduce((s,b)=>s+billLeft(b),0);
   const mDebt=S.monthly.reduce((s,b)=>s+(b.debt||0),0);
-  // annual bills for this calendar year: paid ones that already rolled to next year still count
-  const yNow=String(new Date().getFullYear());
-  const aThisYear=b=>(b.date||"").slice(0,4)===yNow||(!!b.lastPaid&&b.lastPaid.slice(0,4)===yNow&&(b.date||"")>yNow);
-  const aTotal=S.annual.filter(aThisYear).reduce((s,b)=>s+(b.amt||0),0);
-  const aLeft=S.annual.filter(b=>!b.paid&&(b.date||"").slice(0,4)<=yNow).reduce((s,b)=>s+(b.amt||0),0);
+  // Annual bills for this calendar year: paid ones that already rolled to next year still
+  // count, and ones with no date count every year. Optional ones have their own total.
+  const yNow=String(new Date().getFullYear()), yr4=x=>String(x||"").slice(0,4);
+  const aThisYear=b=>!isDay(b.date)?!(b.recur===false&&b.paid&&isDay(b.paidOn)&&yr4(b.paidOn)<yNow)
+    :yr4(b.date)===yNow||(yr4(b.lastPaid)===yNow&&yr4(b.date)>yNow)||(!b.paid&&yr4(b.date)<yNow);
+  const aMust=S.annual.filter(b=>!b.optional), aSum=l=>c2(l.reduce((s,b)=>s+(Number(b.amt)||0),0));
+  const aTotal=aSum(aMust.filter(aThisYear));
+  const aLeft=aSum(aMust.filter(b=>!b.paid&&(!isDay(b.date)||yr4(b.date)<=yNow)));
+  const aOpt=aSum(S.annual.filter(b=>b.optional));
   const iTotal=S.invest.reduce((s,b)=>s+b.amt,0);
   const cashTotal=S.cash.reduce((s,b)=>s+b.amt,0);
   const savingsTotal=S.cash.filter(b=>b.savings).reduce((s,b)=>s+b.amt,0);
@@ -709,24 +949,17 @@ function calc(){
   const allVar=[...S.misc,...(S.health||[]),...(S.transport||[])];
   const miscBudget=budgetSum(allVar);
   const miscSpent=allVar.reduce((s,m)=>s+m.spent,0);
-  const miscLeft=Math.max(0,miscBudget-miscSpent);
+  // category by category, so going over on food doesn't hide the gas money you still need
+  const miscLeft=c2(allVar.reduce((s,m)=>s+(syncSource(m)?0:Math.max(0,(Number(m.budget)||0)-(Number(m.spent)||0))),0));
+  const setAside=setAsideList(), setAsideTotal=c2(setAside.reduce((s,x)=>s+x.amt,0));
+  const lateTotal=c2((S.late||[]).reduce((s,x)=>s+(Number(x.amt)||0),0));
   const paydayInfo=soonestPayday();
   const payday=paydayInfo?paydayInfo.date:null;
   const now=new Date(); now.setHours(0,0,0,0);
   const daysToPay=payday?Math.round((payday-now)/86400000):null;
-  // The month the bills currently represent (the live cycle, not the month being previewed).
-  const cycleBase=cycleStart(0);
-  // Bills due on/before payday for the active cycle.
-  // - An UNPAID bill counts at its due date in this cycle even if that date has already
-  //   passed (it's overdue but still owed — it belongs in "due before payday").
-  // - A PAID bill is done for this cycle, so its next occurrence is next month.
-  const dueBefore=payday?S.monthly.filter(b=>b.due>0).map(b=>{
-    let d=billDateIn(b,cycleBase);
-    if(b.paid) d=billDateIn(b,new Date(cycleBase.getFullYear(),cycleBase.getMonth()+1,1));
-    d.setHours(0,0,0,0);
-    return {bill:b,when:d};
-  }).filter(x=>x.when<=payday).map(x=>x.bill):[];
-  const dueBeforeTotal=dueBefore.reduce((s,b)=>s+(b.paid?eff(b):billLeft(b)),0);
+  const until=nextCheck();
+  const dueList=dueUntil(until);
+  const dueBeforeTotal=c2(dueList.reduce((s,x)=>s+x.amt,0));
   // per-job estimates — ranges (min=base/lowest rate, max=highest rate), OT excluded from budget
   const now2=new Date(); const yr=now2.getFullYear(), mo=now2.getMonth();
   const isOT=r=>/\bot\b|over ?time/i.test(r.name||"");
@@ -764,8 +997,11 @@ function calc(){
     const nMin=usingSchedule?schedNet:netMin, nMax=usingSchedule?schedNet:netMax;
     const stubs=sortedStubs(j);
     const recent=stubs.length?stubs[stubs.length-1]:null;
-    const ytdNet=recent?(recent.summary?.ytd?.net||recent.net||0):0;
-    const ytdGross=recent?(recent.summary?.ytd?.gtw||recent.gross||0):0;
+    // last year's stub says nothing about this year's total
+    const thisYear=!!recent&&stubKey(recent).slice(0,4)===String(yr);
+    const ytdNet=thisYear?(recent.summary?.ytd?.net||recent.net||0):0;
+    // full gross, before pretax deductions (the stub's summary line is taxable gross)
+    const ytdGross=thisYear?(r2((recent.earnings||[]).reduce((s,e)=>s+(Number(e.ytd)||0),0))||recent.summary?.ytd?.gtw||recent.gross||0):0;
     const perMonth=per/12, perWeek=per/52;
     // paychecks with pay date in the current month (actual) and how many periods remain this month
     const paidThisMonth=stubs.filter(s=>{ if(!s.payDate) return false; const d=new Date(s.payDate+"T12:00"); return d.getFullYear()===yr&&d.getMonth()===mo; });
@@ -775,7 +1011,7 @@ function calc(){
     let remainingPeriods=0;
     const pd=j.payAnchor?nextPaydayFreq(j.payAnchor,j.freq,j.payDay2):nextPayday(S.payAnchor);
     if(pd){ const an=j.payAnchor||S.payAnchor, fq=j.payAnchor?j.freq:"biweekly"; let d=pd, g=0;
-      while(d&&d.getFullYear()===yr&&d.getMonth()===mo&&g++<40){ remainingPeriods++; d=paydayOnOrAfter(an,fq,j.payDay2,nextDay(d)); } }
+      while(d&&d.getFullYear()===yr&&d.getMonth()===mo&&g++<40){ if(!paidFor(j,d)) remainingPeriods++; d=paydayOnOrAfter(an,fq,j.payDay2,nextDay(d)); } }
     else { const totalP=Math.round(per/12); remainingPeriods=Math.max(0,totalP-paidThisMonth.length); }
     const monthActualNet=paidThisMonth.reduce((s,st)=>s+(st.net||0),0);
     const monthActualGross=paidThisMonth.reduce((s,st)=>s+(st.gross||0),0);
@@ -798,7 +1034,6 @@ function calc(){
   const yearNetMax=jobCalcs.reduce((s,j)=>s+j.ytdNet+j.netMax*j.per*yearFracLeft,0);
   const ytdGrossTot=jobCalcs.reduce((s,j)=>s+j.ytdGross,0);
   const ytdNetTot=jobCalcs.reduce((s,j)=>s+j.ytdNet,0);
-  const loanDebt=S.monthly.filter(b=>(b.debt||0)>0&&!b.link).reduce((s,b)=>s+b.debt,0);
   // ----- "month settled?" — every bill paid AND the last paycheck of the month is in -----
   const allBillsPaid=S.monthly.length>0 && S.monthly.every(b=>b.paid);
   // is there any remaining payday still inside the current calendar month?
@@ -808,13 +1043,13 @@ function calc(){
     const p=nextPaydayFreq(j.payAnchor,j.freq,j.payDay2);
     if(p && p.getMonth()===cyc.getMonth() && p.getFullYear()===cyc.getFullYear()) paydayLeftThisMonth=true;
   });
-  const monthSettled=allBillsPaid && !paydayLeftThisMonth && S.monthly.length>0;
+  const monthSettled=allBillsPaid && !paydayLeftThisMonth && S.monthly.length>0 && !(S.late||[]).length;
   // If settled, "due this month" rolls forward to next month's full bill run.
-  const nextMonthBills=S.monthly.filter(b=>!b.fromAnnual).reduce((s,b)=>s+eff(b),0)
-    + S.annual.filter(b=>{ if(!b.date) return false; const d=new Date(b.date+"T12:00"); const nm=new Date(cyc.getFullYear(),cyc.getMonth()+1,1); return d.getFullYear()===nm.getFullYear()&&d.getMonth()===nm.getMonth(); }).reduce((s,b)=>s+b.amt,0);
-  const dueThisMonth = monthSettled ? nextMonthBills : mLeft;
+  const nextMonthBills=S.monthly.filter(b=>!b.fromAnnual).reduce((s,b)=>s+usualPay(b),0)
+    + S.annual.filter(b=>{ if(b.optional||!isDay(b.date)) return false; const d=new Date(b.date+"T12:00"); const nm=new Date(cyc.getFullYear(),cyc.getMonth()+1,1); return d.getFullYear()===nm.getFullYear()&&d.getMonth()===nm.getMonth(); }).reduce((s,b)=>s+b.amt,0);
+  const dueThisMonth = monthSettled ? nextMonthBills : c2(mLeft+lateTotal);
   const dueLabel = monthSettled ? "Coming next month" : cycleAhead() ? "Total due in "+monthNameOf(liveCycleKey(),{month:"long"}) : "Total due this month";
-  const totalDebt=ccDebt+loanDebt;
+  const w=worth(S), totalDebt=w.debt;
   // ----- yearly spending estimate -----
   const now3=new Date(); const curMonth=now3.getMonth(); // 0=Jan
   const billAmt=b=>payAmt(b)||0;
@@ -825,19 +1060,26 @@ function calc(){
   const monthlyVar=miscBudget; // misc+health+transport budgets
   const monthlyGoing=monthlyBillsAll+monthlyVar;   // this month onward
   const monthlyPast=monthlyBillsNoNewDebt+monthlyVar; // Jan..last month (drop debt bills not present in Jan)
-  // annual bills, bucketed by the month they're due
-  const annualByMonth=(mo)=>S.annual.reduce((s,b)=>{ if(!b.date) return s; const d=new Date(b.date+"T12:00"); return d.getMonth()===mo?s+(b.amt||0):s; },0);
+  // annual bills by the month they're due; ones with no date count once. An optional one only counts if you paid it.
+  const aYear=S.annual.filter(b=>aThisYear(b)&&(!b.optional||b.paid||yr4(b.lastPaid)===yNow));
+  const annualByMonth=mo=>aYear.reduce((s,b)=>isDay(b.date)&&Number(b.date.slice(5,7))-1===mo?s+(Number(b.amt)||0):s,0);
+  // months already closed this year use what was really spent and paid
+  const closed=mo=>{
+    const h=(S.history||[]).find(x=>x.key===yNow+"-"+String(mo+1).padStart(2,"0")); if(!h) return null;
+    return c2(rowSpent(h)+(h.bills||[]).filter(b=>b.p&&!b.an).reduce((s,b)=>s+(Number(b.a)||0),0));
+  };
   let ySpent=0, yRemain=0;
+  aYear.filter(b=>!isDay(b.date)).forEach(b=>{ if(b.paid) ySpent+=Number(b.amt)||0; else yRemain+=Number(b.amt)||0; });
   for(let mo=0;mo<12;mo++){
-    const base=(mo<curMonth)?monthlyPast:monthlyGoing;
-    const withAnnual=base+annualByMonth(mo);
+    const real=mo<curMonth?closed(mo):null;
+    const withAnnual=(real!==null?real:mo<curMonth?monthlyPast:monthlyGoing)+annualByMonth(mo);
     if(mo<curMonth) ySpent+=withAnnual; else yRemain+=withAnnual;
   }
   const yearSpendEst=ySpent+yRemain;
-  const netWorth=cashTotal+iTotal-totalDebt;
+  const netWorth=w.nw;
   const totalToSpend=spendCash-minKeepTotal;
-  const afterBills=totalToSpend-dueBeforeTotal-miscLeft;
-  return {eff,mTotal,mLeft,mDebt,aTotal,aLeft,iTotal,cashTotal,savingsTotal,minKeepTotal,spendCash,ccDebt,ccLimit,miscBudget,miscSpent,miscLeft,payday,paydayInfo,daysToPay,dueBefore,dueBeforeTotal,dueThisMonth,dueLabel,monthSettled,jobCalcs,hasWeekly,weekMin,weekMax,monthNetMin,monthNetMax,monthGrossMin,monthGrossMax,yearNetMin,yearNetMax,ytdGrossTot,ytdNetTot,totalDebt,netWorth,totalToSpend,afterBills,yearSpendEst,ySpent,yRemain,monthlyGoing,monthlyPast};
+  const afterBills=c2(totalToSpend-dueBeforeTotal-miscLeft-setAsideTotal);
+  return {eff,mTotal,mLeft,mDebt,aTotal,aLeft,iTotal,cashTotal,savingsTotal,minKeepTotal,spendCash,ccDebt,ccLimit,miscBudget,miscSpent,miscLeft,payday,paydayInfo,daysToPay,until,dueList,dueBeforeTotal,setAside,setAsideTotal,lateTotal,aOpt,twice:w.twice,loanDebt:w.loan,dueThisMonth,dueLabel,monthSettled,jobCalcs,hasWeekly,weekMin,weekMax,monthNetMin,monthNetMax,monthGrossMin,monthGrossMax,yearNetMin,yearNetMax,ytdGrossTot,ytdNetTot,totalDebt,netWorth,totalToSpend,afterBills,yearSpendEst,ySpent,yRemain,monthlyGoing,monthlyPast};
 }
 
 // ---------- notifications ----------
@@ -856,9 +1098,9 @@ function collectAlerts(){
   S.credit.filter(c=>c.limit>0&&(c.debt/c.limit)*100>=st.ccPct).forEach(c=>out.push({key:"cc-"+c.id,title:"Card usage high",body:`${c.name} is at ${((c.debt/c.limit)*100).toFixed(0)}% of its limit (${fmt(c.debt)} / ${fmtShort(c.limit)})`}));
   const now=new Date(); now.setHours(0,0,0,0);
   // always the live cycle: previewing a future month doesn't change what's due
-  const cycleBase=cycleStart(0);
+  (S.late||[]).forEach(x=>out.push({key:"unpaid-"+x.id,title:"Still unpaid from "+monthNameOf(x.from,{month:"long"}),body:`${x.name} — ${fmt(x.amt)} from ${monthNameOf(x.from,{month:"long"})} is still marked unpaid`}));
   S.monthly.filter(b=>!b.paid&&b.due>0&&!b.fromAnnual).forEach(b=>{
-    const dd=billDateIn(b,cycleBase);
+    const dd=billDueNow(b);
     const diff=dayDiff(dd,now);
     const on=ord(dd.getDate());
     if(b.autopay&&diff<=0){ out.push(apAlert("monthly",b,on)); return; }
@@ -869,7 +1111,7 @@ function collectAlerts(){
     const dd=new Date(b.date+"T12:00"); dd.setHours(0,0,0,0);
     const diff=Math.round((dd-now)/86400000);
     if(b.autopay&&diff<=0){ out.push(apAlert("annual",b,ord(dd.getDate()))); return; }
-    if(diff>=0&&diff<=st.dueDays) out.push({key:"ann-"+b.id,title:"Annual bill due "+(diff===0?"today":"in "+diff+" days"),body:`${b.name} — ${fmt(b.amt)}`});
+    if(diff>=0&&diff<=st.dueDays) out.push({key:"ann-"+b.id,title:(b.optional?"Optional bill coming up ":"Annual bill due ")+(diff===0?"today":"in "+diff+" days"),body:`${b.name} — ${fmt(b.amt)}`});
   });
   if(st.overBudget!==false){
     const sections=[["Misc",S.misc],["Health",S.health||[]],["Transportation",S.transport||[]]];
@@ -897,15 +1139,17 @@ function buildSchedule(){
   S.monthly.filter(x=>x.due>0&&!x.fromAnnual).forEach(x=>{
     for(let k=0;k<=2;k++){
       if(k===0&&x.paid) continue;
-      const due=billDateIn(x,new Date(cyc.getFullYear(),cyc.getMonth()+k,1)); due.setHours(0,0,0,0);
-      const amt=k===0?billLeft(x):payAmt(x);
+      const due=k===0?billDueNow(x):billDateIn(x,new Date(cyc.getFullYear(),cyc.getMonth()+k,1)); due.setHours(0,0,0,0);
+      const amt=k===0?billLeft(x):usualPay(x);
       remind(due,x.autopay?"Autopay":"Bill due",x.name+" — "+fmt(amt));
       if(x.autopay){ const nx=new Date(due); nx.setDate(nx.getDate()+1); push(nx,"Did autopay go through?",x.name+" — "+fmt(amt)+". Open Ledger to confirm"); }
+      // last call before the month closes on a bill that's past due and not ticked
+      if(k===0){ const last=new Date(cyc.getFullYear(),cyc.getMonth()+1,0); if(due<last) push(last,"Month ends today",x.name+" — "+fmt(amt)+" isn't ticked as paid"); }
     }
   });
   S.annual.filter(x=>!x.paid&&x.date).forEach(x=>{
     const due=new Date(x.date+"T12:00"); due.setHours(0,0,0,0);
-    remind(due,x.autopay?"Annual autopay":"Annual bill due",x.name+" — "+fmt(x.amt));
+    remind(due,x.optional?"Optional bill coming up":x.autopay?"Annual autopay":"Annual bill due",x.name+" — "+fmt(x.amt));
     if(x.autopay){ const nx=new Date(due); nx.setDate(nx.getDate()+1); push(nx,"Did autopay go through?",x.name+" — "+fmt(x.amt)+". Open Ledger to confirm"); }
   });
   out.sort((a,b)=>a.d<b.d?-1:a.d>b.d?1:0);
@@ -970,13 +1214,18 @@ try{ const t=localStorage.getItem(TAB_KEY); if(t&&["budget","monthly","annual","
 function dismissBanner(){ banner=""; render(); }
 // A mirrored annual bill and its Annual entry are the same bill: paying one pays the other.
 function syncAnnualPaid(key,id){
+  let aid=id;
   if(key==="monthly"){
     const m=S.monthly.find(x=>x.id===id); if(!m||!m.fromAnnual) return;
-    S.annual=S.annual.map(a=>a.id===m.fromAnnual?{...a,paid:!!m.paid}:a);
+    aid=m.fromAnnual;
+    S.annual=S.annual.map(a=>a.id===aid?{...a,paid:!!m.paid}:a);
   } else if(key==="annual"){
     const a=S.annual.find(x=>x.id===id); if(!a) return;
     S.monthly=S.monthly.map(m=>m.fromAnnual===id?{...m,paid:!!a.paid}:m);
-  }
+  } else return;
+  // the day it was paid is what brings one with no date back next year
+  S.annual=S.annual.map(a=>a.id===aid?{...a,paidOn:a.paid?ymd(today0()):""}:a);
+  if(S.annual.some(a=>a.id===aid&&a.paid)) S.late=(S.late||[]).filter(x=>x.annual!==aid);
 }
 function togglePaid(key,id){
   checkpoint();
@@ -1000,6 +1249,7 @@ function advanceMonth(){
   // the cycle being closed, and the month the new one stands for
   const closing=liveCycleKey();
   saveMonthSnap(S,monthSnapshot(S,closing,"early"));
+  collectLate(S,closing);
   S.monthly=S.monthly.map(b=>({...b,paid:false,paidPart:0,schedAmt:0,schedDate:""}));
   // auto-added annual bills from the old month don't carry forward
   S.monthly=S.monthly.filter(b=>!b.fromAnnual);
@@ -1009,7 +1259,72 @@ function advanceMonth(){
   persist(); syncAnnualToMonthly(); render();
   banner="Started next month — bills unchecked, spending reset. Undo from the profile menu if that was a mistake.";
   render();
-  openCarryAsk();
+  startAsks();
+}
+// The calendar moved to a new month while Ledger was open or in the background: close the
+// old month now, not whenever the app happens to restart. Waits while a sheet is open.
+function monthTick(){
+  if(!S||saveBlocked||S.monthKey===monthKeyNow()) return false;
+  const host=document.getElementById("sheetHost");
+  if((host&&host.innerHTML.trim())||autoQGet()) return false;
+  const raw=JSON.stringify(S), closes=S.monthKey<monthKeyNow();
+  if(closes) autoBackup("month-close",raw);
+  S=migrate(JSON.parse(raw)); S.viewMonthOffset=0;
+  quietSave=true; try{ persist(); syncAnnualToMonthly(); checkAlerts(); } finally{ quietSave=false; }
+  newStep=true; render(true);
+  if(closes) startAsks();
+  return true;
+}
+function startAsks(){ if(openLateAsk()) return; openCarryAsk(); openAutopayAsk(); }
+
+// ---------- unpaid bills from a closed month ----------
+const lateShown=()=>document.getElementById("sheetHost").innerHTML.includes('id="lateAsk"');
+function openLateAsk(all){
+  const rows=(S.late||[]).filter(x=>all||!x.asked); if(!rows.length) return false;
+  const host=document.getElementById("sheetHost"); if(!all&&!lateShown()&&host.innerHTML.trim()) return false;
+  host.innerHTML=`
+    <div class="overlay center">
+      <div class="menu" id="lateAsk" style="padding:16px;max-height:84vh;overflow-y:auto">
+        <div style="font-weight:700;font-size:15px;margin-bottom:6px">${rows.length} bill${rows.length>1?"s weren't":" wasn't"} ticked as paid</div>
+        <div class="hint" style="margin-bottom:6px">The month closed with ${rows.length>1?"these":"this"} still open. Nothing drops off until you say so.</div>
+        ${rows.map(x=>`<div style="padding:10px 0;border-bottom:1px solid var(--line)">
+          <div style="display:flex;justify-content:space-between;gap:8px"><span style="font-weight:600;font-size:14px">${esc(x.name)}</span><span class="mono" style="font-weight:600">${fmt(x.amt)}</span></div>
+          <div class="hint">${monthNameOf(x.from)}${isDay(x.due)?" · due "+fmtDate(x.due):""}${x.auto?" · autopay":""}</div>
+          <div style="display:flex;gap:8px;margin-top:8px">
+            <button class="cbtn" style="flex:1" onclick="lateAnswer(${x.id},'paid')">I paid it</button>
+            <button class="cbtn" style="flex:1;color:var(--red)" onclick="lateAnswer(${x.id},'owe')">Still owe it</button>
+            <button class="cbtn" style="flex:1" onclick="lateAnswer(${x.id},'skip')">Didn't need to</button>
+          </div></div>`).join("")}
+        <div class="hint" style="margin-top:10px">Still owe it keeps the bill on the Monthly tab and in what's due. I paid it only ticks it; it doesn't move money.</div>
+        <div style="display:flex;justify-content:flex-end;margin-top:12px"><button class="btn ghost" style="width:auto;padding:8px 16px" onclick="lateDone()">${all?"Close":"Decide later"}</button></div>
+      </div>
+    </div>`;
+  lateAll=!!all;
+  return true;
+}
+let lateAll=false;
+function lateAnswer(id,ans){
+  const x=(S.late||[]).find(y=>y.id===id); if(!x) return;
+  checkpoint();
+  if(ans==="owe") S.late=S.late.map(y=>y.id===id?{...y,asked:true}:y);
+  else {
+    S.late=S.late.filter(y=>y.id!==id);
+    if(ans==="paid"){
+      S.history=(S.history||[]).map(h=>h.key!==x.from?h:{...h,bills:(h.bills||[]).map(b=>(x.bill?b.id===x.bill:b.an&&b.n===x.name)?{...b,p:true}:b)});
+      if(x.annual){ S.annual=S.annual.map(a=>a.id===x.annual?{...a,paid:true}:a); syncAnnualPaid("annual",x.annual); }
+    }
+    addLog({name:x.name,action:ans==="paid"?`paid (${monthNameOf(x.from,{month:"short"})} bill)`:`${monthNameOf(x.from,{month:"short"})} bill didn't need paying`,delta:ans==="paid"?-x.amt:0,cat:"monthly"});
+  }
+  persist(); checkAlerts(); render(true);
+  if(!openLateAsk(lateAll)) lateDone();
+}
+function lateDone(){ const all=lateAll; closeSheet(); if(!all){ openCarryAsk(); openAutopayAsk(); } }
+function lateHTML(){
+  const l=S.late||[]; if(!l.length) return "";
+  return `<div class="card" style="border-color:var(--red);cursor:pointer" onclick="openLateAsk(true)">
+    <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px"><b class="r" style="font-size:13px">Unpaid from an earlier month</b><span class="mono r" style="font-weight:700">${fmt(l.reduce((s,x)=>s+x.amt,0))}</span></div>
+    ${l.map(x=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:2px 0"><span>${esc(x.name)} <span class="d">· ${monthNameOf(x.from,{month:"short"})}</span></span><span class="mono">${fmt(x.amt)}</span></div>`).join("")}
+    <div class="hint" style="margin-top:4px">Tap to mark as paid or remove.</div></div>`;
 }
 
 // ---------- overspend carryover ----------
@@ -1051,7 +1366,7 @@ function carryRollover(d,fromKey){
   CARRY_CATS.forEach(k=>{
     d[k]=(d[k]||[]).map(m=>{
       // a budget that follows an account never carries: the account balance already shows it
-      if(syncSource(m,d)){ const o={...m,carries:[],spent:0}; delete o.nextBudget; return o; }
+      if(syncSource(m,d)){ const o={...m,carries:[],spent:0}; delete o.nextBudget; delete o.baseBudget; return o; }
       // finished carries drop off; ones still being spread keep going
       const carries=(m.carries||[]).filter(c=>c.n>0&&c.left>=0.005).map(c=>({...c}));
       const over=c2((m.spent||0)-(m.budget||0));
@@ -1064,7 +1379,8 @@ function carryRollover(d,fromKey){
       const out={...m,carries,spent:c2(carries.reduce((s,c)=>s+c.cur,0))};
       // a budget planned for next month takes over now
       if(typeof m.nextBudget==="number"&&isFinite(m.nextBudget)) out.budget=Math.max(0,c2(m.nextBudget));
-      delete out.nextBudget;
+      else if(typeof m.baseBudget==="number"&&isFinite(m.baseBudget)) out.budget=Math.max(0,c2(m.baseBudget));  // a one-month cut ends
+      delete out.nextBudget; delete out.baseBudget;
       return out;
     });
   });
@@ -1105,7 +1421,7 @@ let carryUI=null;
 let apUI=false;
 // this cycle's due date for the bill (YYYY-MM-DD), or "" if it has none
 function apDue(k,b){
-  if(k==="monthly") return b.due>0&&!b.fromAnnual?ymd(billDateIn(b,cycleStart(0))):"";
+  if(k==="monthly") return b.due>0&&!b.fromAnnual?ymd(billDueNow(b)):"";
   return typeof b.date==="string"&&/^\d{4}-\d\d-\d\d$/.test(b.date)?b.date:"";
 }
 function autopayPending(){
@@ -1148,6 +1464,7 @@ function renderAutopayAsk(){
         <button class="cbtn on" style="flex:1" onclick="apAnswer('${r.k}',${r.id},'yes')">Yes, it went through</button>
         <button class="cbtn" style="flex:1;color:var(--red)" onclick="apAnswer('${r.k}',${r.id},'no')">No</button>
       </div>
+      ${(t=>t?`<button class="btn ghost" style="width:100%;margin-top:6px;padding:6px;font-size:12px" onclick="apAnswer('${r.k}',${r.id},'move')">Yes, and update balances: ${t}</button>`:"")(settleText(r.k,b))}
       <button class="btn ghost" style="width:100%;margin-top:6px;padding:6px;font-size:12px" onclick="apAnswer('${r.k}',${r.id},'later')">Not sure yet</button>
     </div>`;
   };
@@ -1157,19 +1474,46 @@ function renderAutopayAsk(){
         <div style="font-weight:700;font-size:15px;margin-bottom:6px">Did autopay go through?</div>
         <div class="hint" style="margin-bottom:6px">Check the account if you're not sure. A low balance can make an autopay fail.</div>
         ${rows.map(item).join("")}
-        <div class="hint" style="margin-top:10px">Yes ticks it paid. No keeps it unpaid and marks it so you can sort it out. Not sure yet asks again tomorrow.</div>
+        <div class="hint" style="margin-top:10px">Yes only ticks it paid. Use the update button if you haven't changed those balances yourself yet. No keeps it unpaid and marks it so you can sort it out. Not sure yet asks again tomorrow.</div>
         <div style="display:flex;justify-content:flex-end;margin-top:12px">
           <button class="btn ghost" style="width:auto;padding:8px 16px" onclick="apLaterAll()">Ask me tomorrow</button>
         </div>
       </div>
     </div>`;
 }
+// the account that pays a bill, and the card a bill is for when only the names match
+const billAccount=b=>b.acct?(S.cash.find(a=>a.name===b.acct)?"cash:"+S.cash.find(a=>a.name===b.acct).id:S.credit.find(c=>c.name===b.acct)?"credit:"+S.credit.find(c=>c.name===b.acct).id:""):"";
+const cardNamed=b=>!b.link&&!(Number(b.debt)>0)?S.credit.find(c=>{ const x=cardBill(c); return x&&x.id===b.id; })||null:null;
+const billAmtNow=(k,b)=>k==="annual"?Number(b.amt)||0:billLeft(b);
+function settleText(k,b){
+  const amt=billAmtNow(k,b), ref=billAccount(b), out=[];
+  if(ref) out.push(`${fmt(amt)} ${ref.startsWith("cash:")?"out of":"onto"} ${esc(b.acct)}`);
+  if(Number(b.debt)>0||cardNamed(b)) out.push(`${fmt(amt)} off what you owe`);
+  return out.join(", ");
+}
+function settleBill(k,b){
+  const amt=billAmtNow(k,b), ref=billAccount(b), id=Number(ref.split(":")[1]);
+  if(ref.startsWith("cash:")) cashAdj(id,-amt,"autopay");
+  else if(ref){ const cc=S.credit.find(x=>x.id===id), nd=c2((Number(cc.debt)||0)+amt); S.credit=S.credit.map(x=>x.id===id?{...x,debt:nd}:x); if(cc.link) propagateLink(cc.link,nd); addLog({name:cc.name,action:"charged",delta:amt,cat:"credit"}); }
+  lowerDebt(k,b,amt);
+}
+// take a payment off what's owed, on the bill and on the card it pays
+function lowerDebt(k,b,amt){
+  const cc=cardNamed(b);
+  if(cc){ S.credit=S.credit.map(x=>x.id===cc.id?{...x,debt:c2((Number(x.debt)||0)-amt)}:x); return; }
+  const now=S[k].find(x=>x.id===b.id); if(!now||!(Number(now.debt)>0)) return;
+  // a card can go below zero (a credit); a loan can't
+  const card=now.link&&S.credit.some(x=>x.link===now.link), nd=card?c2(now.debt-amt):Math.max(0,c2(now.debt-amt));
+  S[k]=S[k].map(x=>x.id===b.id?{...x,debt:nd}:x);
+  if(now.link) propagateLink(now.link,nd);
+}
 function apAnswer(k,id,ans){
   const b=(S[k]||[]).find(x=>x.id===id);
   if(b){
     const d=apDue(k,b);
-    if(ans==="yes"){
+    if(ans==="yes"||ans==="move"){
       checkpoint();
+      if(ans==="move") settleBill(k,b);
       S[k]=S[k].map(x=>x.id===id?{...x,paid:true,apNo:"",apLater:""}:x);
       syncAnnualPaid(k,id);
       addLog({name:b.name,action:"paid (autopay)",delta:-(k==="annual"?Number(b.amt)||0:billLeft(b)),cat:k});
@@ -1423,7 +1767,7 @@ function stTryDraft(jid,sid){
   const d=stDraftFor(jid,sid);
   if(!d) return false;
   const when=new Date(d.at);
-  const label=fmtDate(when.toISOString().slice(0,10))+" "+when.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});
+  const label=fmtDate(ymd(when))+" "+when.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});
   if(confirm(`You have an unsaved paystub from ${label}. Pick up where you left off?\n\nCancel starts fresh.`)){
     F={ovr:{},...d.F};
     renderSheet();
@@ -1758,7 +2102,7 @@ function doCopy(){
 // Save straight to a file through the Android bridge — no clipboard, no size cap.
 function doSaveFile(){
   const txt=backupString(true); // file can hold the photo fine
-  const stamp=new Date().toISOString().slice(0,10);
+  const stamp=ymd(new Date());
   const name="ledger-backup-"+stamp+".json";
   try{
     if(window.Android&&window.Android.saveBackup){
@@ -1836,7 +2180,7 @@ function restoreFileChosen(inp){
 // ---- automatic backups ----
 // Written to Documents/Ledger on the phone (visible in My Files, survives uninstall),
 // on "Start next month", before a restore or reset, at the calendar month change and
-// once a week. The Android side keeps the newest 8.
+// once a day. The Android side keeps the newest 14, plus the last 6 month closes.
 const AUTO_KEY=KEY+"-autoBackupAt";
 function hasAutoBackup(){ return !!(typeof window!=="undefined"&&window.Android&&typeof window.Android.autoBackup==="function"); }
 function lastAutoBackupAt(){ try{ return Number(localStorage.getItem(AUTO_KEY)||0); }catch(e){ return 0; } }
@@ -1857,8 +2201,8 @@ function autoBackup(reason,raw){
 window.ledgerAutoBackupStatus=function(ok,msg){
   if(!ok){ banner="Automatic backup failed: "+msg+". Save one from Settings → Backup & restore."; try{render(true);}catch(e){} }
 };
-function weeklyAutoBackup(){
-  if(Date.now()-lastAutoBackupAt()>7*24*3600*1000) autoBackup("weekly");
+function dailyAutoBackup(){
+  if(Date.now()-lastAutoBackupAt()>20*3600*1000) autoBackup("daily");
 }
 function autoBackupList(){
   if(!(hasAutoBackup()&&typeof window.Android.listBackups==="function")) return [];
@@ -1914,15 +2258,16 @@ function snapshotData(){
   }));
   const budgeted=snapR(categories.reduce((t,x)=>t+(x.followsAccount!==undefined?x.spent:x.budget),0)), spent=snapR(categories.reduce((t,x)=>t+x.spent,0));
   return {
-    month:S.monthKey||monthKeyNow(),
+    month:liveCycleKey(),
     totals:{cash:snapR(c.cashTotal),savings:snapR(c.savingsTotal),spendable:snapR(c.spendCash),
-      creditCardDebt:snapR(c.ccDebt),loans:snapR(c.mDebt),investments:snapR(c.iTotal),
+      creditCardDebt:snapR(c.ccDebt),loans:snapR(c.loanDebt),totalDebt:snapR(c.totalDebt),investments:snapR(c.iTotal),netWorth:snapR(c.netWorth),
       budgeted,spent,left:snapR(budgeted-spent)},
     categories,
     accounts:S.cash.map(a=>({name:String(a.name||""),type:a.savings?"savings":"checking",balance:snapR(a.amt)})),
     creditCards:S.credit.map(a=>({name:String(a.name||""),owed:snapR(a.debt),limit:snapR(a.limit)})),
-    loans:S.monthly.filter(b=>Number(b.debt||0)>0).map(b=>({name:String(b.name||""),owed:snapR(b.debt)})),
-    investments:S.invest.map(a=>({name:String(a.name||""),balance:snapR(a.amt)})),
+    loans:ownLoans(S).map(b=>({name:String(b.name||""),owed:snapR(b.debt)})),
+    investments:S.invest.map(a=>({name:String(a.name||""),balance:snapR(a.amt),...(c.twice.includes(a)?{alsoInAccounts:true}:{})})),
+    ...(c.twice.length?{countedTwice:c.twice.length}:{}),
   };
 }
 function snapshotFiles(data,when){
@@ -1954,7 +2299,9 @@ function snapshotFiles(data,when){
     "- Cash: "+fmt(t.cash)+" ("+fmt(t.savings)+" in savings, "+fmt(t.spendable)+" spendable)",
     "- Credit card debt: "+fmt(t.creditCardDebt),
     ...(t.loans?["- Loans: "+fmt(t.loans)]:[]),
-    "- Investments: "+fmt(t.investments),"");
+    "- Total debt: "+fmt(t.totalDebt),
+    "- Investments: "+fmt(t.investments),
+    "- Net worth: "+fmt(t.netWorth)+(data.countedTwice?" (accounts on both lists counted once)":""),"");
   return {md:L.join("\n"),json};
 }
 function scheduleSnapshot(){
@@ -2038,17 +2385,25 @@ function openSnapshot(){
 function apBoxHTML(){
   return `<label class="fld" style="flex-direction:row;align-items:center;gap:8px;min-width:100%"><input type="checkbox" ${F.autopay?"checked":""} onchange="fSetBool('autopay',this.checked)" style="width:auto"><span style="text-transform:none">Autopay is on. On the due date Ledger asks if the payment went through.</span></label>`;
 }
+const ckBox=(on,change,text)=>`<label class="fld" style="flex-direction:row;align-items:center;gap:8px;min-width:100%"><input type="checkbox" ${on?"checked":""} onchange="${change}" style="width:auto"><span style="text-transform:none">${text}</span></label>`;
+const noEarlyBox=()=>ckBox(F.noEarly,"fSetBool('noEarly',this.checked);recPanel()","Don't pay early. Keeps its normal payment and never gets extra, for a phone with a monthly trade-in credit, say.");
+// an annual bill with no set date; unticking brings back the date it had
+let annualDate="";
+function annualNoDate(on){
+  if(on){ annualDate=F.date||annualDate; F.date=""; } else F.date=annualDate||ymd(new Date());
+  syncRerender();
+}
 const BLANK={
-  monthly:{name:"",due:1,minAmt:0,amt:0,paid:false,debt:0,apr:0,note:"",link:"",acct:"",schedAmt:0,schedDate:"",url:"",hcat:"",janStart:false,autopay:false},
-  annual:{name:"",date:new Date().getFullYear()+"-01-01",amt:0,paid:false,url:"",recur:true,autopay:false},
-  invest:{name:"",apy:0,amt:0,goal:1000,link:"",url:""},
+  monthly:{name:"",due:1,minAmt:0,amt:0,paid:false,debt:0,apr:0,note:"",link:"",acct:"",schedAmt:0,schedDate:"",url:"",hcat:"",janStart:false,autopay:false,noEarly:false},
+  annual:{name:"",date:new Date().getFullYear()+"-01-01",amt:0,paid:false,url:"",recur:true,autopay:false,optional:false},
+  invest:{name:"",apy:0,amt:0,goal:0,link:"",url:""},
   cash:{name:"",tag:"",amt:0,apy:0,link:"",savings:false,minKeep:0,last4:"",l4type:"account",url:""},
-  credit:{name:"",limit:0,debt:0,apr:0,note:"",link:"",last4:"",url:""},
+  credit:{name:"",limit:0,debt:0,apr:0,note:"",link:"",last4:"",url:"",noEarly:false,noScore:false},
   misc:{name:"",budget:0,spent:0,acct:""},
   health:{name:"",budget:0,spent:0,cat:"medical",acct:""},
   transport:{name:"",budget:0,spent:0,acct:""},
 };
-const TITLES={monthly:"Monthly bill",annual:"Annual bill",invest:"Investment",cash:"Bank account",credit:"Credit card",misc:"Misc category",health:"Health category",transport:"Transportation category",stub:"Paystub"};
+const TITLES={monthly:"Monthly bill",annual:"Annual bill",invest:"Investment account",cash:"Bank account",credit:"Credit card",misc:"Misc category",health:"Health category",transport:"Transportation category",stub:"Paystub"};
 const ADJ={misc:["spent","spent"],health:["spent","spent"],transport:["spent","spent"],cash:["amt","balance"],invest:["amt","balance"],credit:["debt","debt"],monthly:["debt","debt"]};
 
 function openEdit(t,id){
@@ -2103,7 +2458,8 @@ function saveSheet(){
   // Linked records share one balance. Only push this record's balance to the group when you
   // actually changed it here; otherwise it takes the group's balance (so adding "Visa payment"
   // with debt left at 0 no longer wipes the card's real balance).
-  const vfLink=VALUE_FIELD[key];
+  const vfLink=VALUE_FIELD[key], was=editing.item;
+  if((key==="misc"||key==="health"||key==="transport")&&was&&Number(was.budget)!==Number(F.budget)) delete F.baseBudget;  // typed a new budget: that's the usual one now
   let pushLink=false;
   if(F.link&&vfLink){
     const group=linkGroupValue(F.link,editing.item?editing.item.id:undefined);
@@ -2120,26 +2476,44 @@ function saveSheet(){
     }
   } else { F.id=Date.now(); S[key].push(F); addLog({name:F.name,action:"added",delta:0,cat:key}); }
   if(pushLink) propagateLink(F.link,F[vfLink]);
-  if(key==="annual") S.monthly=S.monthly.map(m=>m.fromAnnual===F.id?{...m,autopay:!!F.autopay}:m);
+  if(key==="annual") annualToCopy(was,F);
   if(key==="monthly"&&F.fromAnnual) S.annual=S.annual.map(a=>a.id===F.fromAnnual?{...a,autopay:!!F.autopay}:a);
-  // keep APR consistent across linked records
-  if(F.link){
-    if(Number(F.apr||0)>0){
-      // push our APR to partners that don't have one
-      ["monthly","credit"].forEach(k=>{ S[k]=(S[k]||[]).map(x=>(x.link===F.link&&x.id!==F.id&&!(Number(x.apr||0)>0))?{...x,apr:Number(F.apr)}:x); });
-    } else {
-      // we don't have an APR — pull one from a partner that does
+  // A linked card and bill share one APR and one "don't pay early". Changing either here
+  // changes both, and 0% counts (a promo rate).
+  if(F.link&&(key==="monthly"||key==="credit")){
+    const newLink=!was||was.link!==F.link, apr=Number(F.apr||0), touched=apr!==Number(was&&was.apr||0);
+    const toPartners=o=>["monthly","credit"].forEach(k=>{ S[k]=S[k].map(x=>x.link===F.link&&x.id!==F.id?{...x,...o}:x); });
+    if(touched&&(apr>0||!newLink)) toPartners({apr});
+    else if(!(apr>0)){
       let found=0;
-      ["credit","monthly"].forEach(k=>{ (S[k]||[]).forEach(x=>{ if(x.link===F.link&&x.id!==F.id&&Number(x.apr||0)>0&&!found) found=Number(x.apr); }); });
-      if(found){ S[key]=S[key].map(x=>x.id===F.id?{...x,apr:found}:x); }
+      ["credit","monthly"].forEach(k=>S[k].forEach(x=>{ if(x.link===F.link&&x.id!==F.id&&Number(x.apr||0)>0&&!found) found=Number(x.apr); }));
+      if(found) S[key]=S[key].map(x=>x.id===F.id?{...x,apr:found}:x);
     }
+    if(!!F.noEarly!==!!(was&&was.noEarly)&&(F.noEarly||!newLink)) toPartners({noEarly:!!F.noEarly});
   }
   persist(); checkAlerts();
   if((key==="misc"||key==="health"||key==="transport")&&!F.sync&&F.budget>0&&F.spent>F.budget){
     render();
     if(maybeOfferCompensate(F)) return;
   }
-  closeSheet(); render();
+  closeSheet();
+  if(key==="annual"){ quietSave=true; try{ syncAnnualToMonthly(); }finally{ quietSave=false; } }
+  render();
+}
+// An account that was added under Bank but is really an investment: same entry, right list.
+function cashToInvest(){
+  const a=editing&&editing.item; if(!a) return;
+  if(a.link&&S.invest.some(v=>v.link===a.link)){ alert(`${a.name} is already on Investments too, linked to this entry, and counts once.`); return; }
+  const ref="cash:"+a.id, uses=[...allCatsWithKey().filter(({m})=>m.acct===ref||(m.syncFrom||[]).includes(ref)).map(({m})=>m.name),
+    ...S.monthly.filter(b=>b.acct===a.name).map(b=>b.name)];
+  if(uses.length){ alert(`${a.name} is still used by ${uses.join(", ")}. Pick another account there first, then move it.`); return; }
+  if(!confirm(`Move ${a.name} to Investments? It keeps its ${fmt(a.amt)} value and leaves your bank accounts.${a.url?" If it updates itself, turn that on again there.":""}`)) return;
+  checkpoint();
+  S.cash=S.cash.filter(x=>x.id!==a.id);
+  S.invest.push({...BLANK.invest,id:a.id,name:a.name,amt:a.amt,apy:Number(a.apy)||0,link:a.link||"",url:a.url||"",last4:a.last4||""});
+  addLog({name:a.name,action:"moved to Investments",delta:0,cat:"invest"});
+  persist(); checkAlerts(); closeSheet(); setTab("invest");
+  undoToast(`Moved ${a.name} to Investments`);
 }
 function delSheet(){
   checkpoint();
@@ -2288,19 +2662,23 @@ function renderSheet(){
         </select></label>`;
       body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="site or app link"`);
       body+=autoBlockHTML();
+      if((F.debt||0)>0) body+=noEarlyBox();
       if((F.debt||0)>0) body+=`<label class="fld" style="flex-direction:row;align-items:center;gap:8px;min-width:100%"><input type="checkbox" ${F.janStart?"checked":""} onchange="fSet('janStart',this.checked)" style="width:auto"><span style="text-transform:none">This debt existed since January 1 (for the yearly spending estimate)</span></label>`;
     }
     if(t==="annual"){
-      body+=fld("Due date","f_date","date",F.date,`onchange="fSet('date',this.value)"`);
+      body+=F.date?fld("Due date","f_date","date",F.date,`onchange="fSet('date',this.value)"`):"";
+      body+=ckBox(!F.date,"annualNoDate(this.checked)","No set date. Counts in the yearly total, with no due date or reminders.");
+      body+=ckBox(F.optional,"fSetBool('optional',this.checked)","Optional. Gets its own total and stays out of what you have to pay.");
       body+=fld("Amount","f_amt","number",F.amt,`oninput="fSetNum('amt',this.value)"`);
       body+=apBoxHTML();
-      body+=`<label class="fld" style="flex-direction:row;align-items:center;gap:8px;min-width:100%"><input type="checkbox" ${F.recur!==false?"checked":""} onchange="fSet('recur',this.checked)" style="width:auto"><span style="text-transform:none">Repeats every year (after its date passes, a paid bill comes back unpaid for next year)</span></label>`;
+      body+=`<label class="fld" style="flex-direction:row;align-items:center;gap:8px;min-width:100%"><input type="checkbox" ${F.recur!==false?"checked":""} onchange="fSet('recur',this.checked)" style="width:auto"><span style="text-transform:none">Repeats every year (a paid bill comes back unpaid for next year${F.date?" after its date passes":""})</span></label>`;
       body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="site or app link"`);
     }
     if(t==="invest"){
-      body+=fld("Balance","f_amt","number",F.amt,`oninput="fSetNum('amt',this.value)"`);
-      body+=fld("Goal","f_goal","number",F.goal,`oninput="fSetNum('goal',this.value)"`);
-      body+=fld("APY %","f_apy","number",F.apy,`oninput="fSetNum('apy',this.value)"`);
+      body+=`<div class="hint" style="width:100%">Counts in your net worth, not in spendable cash or Safe till payday. Update the value whenever it moves.</div>`;
+      body+=fld("Current value","f_amt","number",F.amt||"",`oninput="fSetNum('amt',this.value)" placeholder="0.00"`);
+      body+=fld("Goal (optional)","f_goal","number",F.goal||"",`oninput="fSetNum('goal',this.value)" placeholder="none"`);
+      body+=fld("Interest rate % (only if it pays one)","f_apy","number",F.apy||"",`oninput="fSetNum('apy',this.value)" placeholder="none"`);
       body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="site or app link"`);
       body+=autoBlockHTML();
     }
@@ -2322,6 +2700,7 @@ function renderSheet(){
       body+=`<label style="display:flex;align-items:center;gap:8px;width:100%;cursor:pointer;margin-top:4px">
         <input type="checkbox" ${F.savings?"checked":""} onchange="fSetBool('savings',this.checked)" style="width:18px;height:18px;accent-color:var(--purple)">
         <span style="font-size:13px">Savings account <span class="d">(excluded from spendable)</span></span></label>`;
+      if(editing.item) body+=`<button class="btn ghost" style="width:100%;margin-top:6px" onclick="cashToInvest()">📈 &nbsp;This is an investment. Move it to Investments</button>`;
     }
     if(t==="credit"){
       body+=fld("Limit","f_limit","number",F.limit,`oninput="fSetNum('limit',this.value)"`);
@@ -2331,6 +2710,8 @@ function renderSheet(){
       body+=fld("Link to app/site (URL, optional)","f_url","text",F.url||"",`oninput="fSet('url',this.value)" placeholder="robinhood.com or app link"`);
       body+=autoBlockHTML();
       body+=fld("Note","f_note","text",F.note,`oninput="fSet('note',this.value)"`);
+      body+=noEarlyBox();
+      body+=ckBox(F.noScore,"fSetBool('noScore',this.checked)","Leave out of the credit score goal. For pay-later or borrow accounts that aren't really cards.");
     }
     if(t==="misc"||t==="transport"){
       body+=F.sync&&syncSource(F)?`<div class="hint" style="margin:4px 0 8px">Budget follows ${esc(syncSource(F).name)}, so it isn't typed in here.</div>`:fld("Monthly budget","f_budget","number",F.budget,`oninput="fSetNum('budget',this.value)"`);
@@ -2411,11 +2792,11 @@ function renderSheet(){
 
 // ---------- render helpers ----------
 const INFO={
-  spend:{t:"Total Extra Cash Available",b:"Non-savings cash minus the minimum balances each account needs to stay open. This is money you can spend without touching savings or dipping below account minimums. It does NOT subtract upcoming bills — check \"Due by payday\" before spending it all."},
+  spend:{t:"Total Extra Cash Available",b:"Non-savings cash minus the minimum balances each account needs to stay open. This is money you can spend without touching savings or dipping below account minimums. It does NOT subtract upcoming bills or money set aside in accounts your budgets follow. Safe till payday does."},
   payday:{t:"Payday schedule",b:"Repeats every 2 weeks from the date you set. If you sometimes get paid early, set this to the guaranteed (later) date so the countdown never over-promises."},
   duemonth:{t:"Total due this month",b:"Every unpaid monthly bill remaining this month — the ones due before your next paycheck plus everything after it until the month ends. Once the month is settled (all bills paid and the last paycheck of the month received), this rolls forward to show next month's bills instead, so you're never left staring at $0 while next month's due dates approach."},
   monthbudget:{t:"Monthly budget",b:"Everything you expect to spend this month: all monthly bills (full recurring amounts, paid or not) plus every spending category budget — Misc, Health, and Transportation. This is your total planned outflow — compare it to your monthly income to see how much room you have to adjust."},
-  yearspend:{t:"Estimated spending this year",b:"A projection of your total 2026 outflow. Each remaining month uses your current monthly bills (budgeted-to-pay amounts) plus your Misc, Health, and Transportation budgets, plus any annual bills due that month. Earlier months in the year are estimated the same way, but debt payments that didn't exist on January 1 are left out — so the backfill reflects starting the year with only the debts you marked as existing since January. The total re-projects at the end of each month as your budgets change."},
+  yearspend:{t:"Estimated spending this year",b:"A projection of everything you'll spend this calendar year. Each remaining month uses your current monthly bills (budgeted-to-pay amounts) plus your Misc, Health, and Transportation budgets, plus any annual bills due that month. Months that Ledger has already closed use what you really spent and paid. Months before that are estimated the same way, but debt payments that didn't exist on January 1 are left out — so the backfill reflects starting the year with only the debts you marked as existing since January. The total re-projects at the end of each month as your budgets change."},
   basegross:{t:"Base Gross",b:"Gross pay at your regularly scheduled hours for this job — no overtime, extra shifts, bonuses, or prizes. If the job has more than one rate, this is a range from the lowest to the highest rate."},
   basenet:{t:"Base Net",b:"Base Gross minus your current deduction + tax rate (learned from your latest stub). This is your expected take-home for a normal period."},
   netest:{t:"Net income estimate",b:"Take-home estimates. Ranges: minimum = lowest budget rate, maximum = highest. Overtime is excluded because it isn't guaranteed. \"Actual\" figures come from pay stubs you've entered, matched by pay date."},
@@ -2425,7 +2806,7 @@ const INFO={
   unalloc:{t:"Minimum Unallocated Funds",b:"Your minimum estimated monthly take-home minus your monthly budget (bills + misc). What's left over in the leanest case — money not already spoken for."},
   labelrates:{t:"Other pay labels",b:"Extra pay types like PTO or holiday — a label with a rate but no scheduled hours. These aren't part of your base estimate (that's just your regular hours). They're used when you log those hours on your schedule or enter them on a stub."},
   schedule:{t:"Schedule",b:"Enter hours as you work or as you're scheduled. Pick the matching pay label (Base, Shift 2, PTO, etc.) and enter hours — different rates on the same day are supported. Once a schedule exists, estimates use it instead of the min/max range. When you enter the actual pay stub, that becomes the source of truth instead."},
-  netw:{t:"Net worth",b:"Total cash + investments − total debt (cards and loans)."},
+  netw:{t:"Net worth",b:"Total cash + investments − total debt (cards and loans). An account that's on both Accounts and Investments with the same sync key counts once."},
 };
 function infoPop(key){
   const i=INFO[key]; if(!i) return;
@@ -3707,9 +4088,9 @@ function openAddMenu(){
 // ---------- spending breakdown ----------
 function openSpendChart(){
   const cats=[
-    ...S.misc.map(m=>({name:m.name,spent:m.spent,budget:m.budget,sec:"Misc",color:"var(--blue)"})),
-    ...(S.health||[]).map(m=>({name:m.name,spent:m.spent,budget:m.budget,sec:"Health",color:"var(--purple)"})),
-    ...(S.transport||[]).map(m=>({name:m.name,spent:m.spent,budget:m.budget,sec:"Transportation",color:"var(--amber)"})),
+    ...S.misc.map(m=>({name:m.name,spent:catSpent({s:m.spent,ci:carryIn(m)}),over:m.budget>0&&m.spent>m.budget,budget:m.budget,sec:"Misc",color:"var(--blue)"})),
+    ...(S.health||[]).map(m=>({name:m.name,spent:catSpent({s:m.spent,ci:carryIn(m)}),over:m.budget>0&&m.spent>m.budget,budget:m.budget,sec:"Health",color:"var(--purple)"})),
+    ...(S.transport||[]).map(m=>({name:m.name,spent:catSpent({s:m.spent,ci:carryIn(m)}),over:m.budget>0&&m.spent>m.budget,budget:m.budget,sec:"Transportation",color:"var(--amber)"})),
   ].filter(x=>x.spent>0).sort((a,b)=>b.spent-a.spent);
   const total=cats.reduce((s,x)=>s+x.spent,0);
   const billsPaid=S.monthly.reduce((s,b)=>s+billPaidPart(b),0);
@@ -3718,7 +4099,7 @@ function openSpendChart(){
   const rows=cats.map(x=>{
     const pctOfTotal=total?(x.spent/total)*100:0;
     const barW=max?(x.spent/max)*100:0;
-    const over=x.budget>0&&x.spent>x.budget;
+    const over=x.over;
     return `<div style="margin-bottom:10px">
       <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px">
         <span style="font-weight:600">${esc(x.name)} <span class="d" style="font-weight:400">${esc(x.sec)}</span></span>
@@ -3817,7 +4198,7 @@ function compensateAdjust(sec,id){
         <div style="font-weight:700;font-size:15px;margin-bottom:4px">Lower ${esc(m.name)}</div>
         <div class="hint" style="margin-bottom:12px">Current budget ${fmt(m.budget)} · ${fmt(room)} unspent. Still covering ${fmt(obComp.over)}.</div>
         ${fld("Lower this budget by","caCut","number",F.cut,`oninput="fSetNum('cut',this.value);const p=document.getElementById('caPrev');if(p)p.textContent=fmt(Math.max(0,${m.budget}-(F.cut||0)))"`)}
-        <div class="hint" style="margin-top:4px">New budget will be <span id="caPrev">${fmt(Math.max(0,m.budget-(F.cut||0)))}</span>.</div>
+        <div class="hint" style="margin-top:4px">This month's budget will be <span id="caPrev">${fmt(Math.max(0,m.budget-(F.cut||0)))}</span>.</div>
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
           <button class="btn ghost" style="width:auto" onclick="compensatePick()">← Back</button>
           <button class="btn" style="width:auto" onclick="applyCompensate('${sec}',${id})">Apply</button>
@@ -3830,7 +4211,7 @@ function applyCompensate(sec,id){
   if(cut>0){
     const m=(S[sec]||[]).find(x=>x.id===id);
     const nv=Math.max(0,Math.round((m.budget-cut)*100)/100);
-    S[sec]=S[sec].map(x=>x.id===id?{...x,budget:nv}:x);
+    S[sec]=S[sec].map(x=>x.id===id?budgetNow(x,nv):x);
     obComp.over=Math.max(0,Math.round((obComp.over-cut)*100)/100);
     persist(); render();
   }
@@ -3893,7 +4274,7 @@ function suggestBudget(key,m){
   const src=syncSource(m); if(src) return {sync:true,why:`Follows ${src.name}, so its budget is whatever that account has.`};
   const hist=catHist(key,m,6);
   const now=Math.max(0,c2((Number(m.spent)||0)-carryIn(m)));
-  const cur=c2(m.budget);
+  const cur=usualBudget(m);
   const recent=hist.slice(-3);
   const used=recent.filter(h=>h.s>=1).length+(now>=1?1:0);
   const list=a=>a.map(h=>`${shortMon(h.key)} ${fmt(h.s)}`).join(", ");
@@ -3921,6 +4302,15 @@ function suggestBudget(key,m){
   return {amt:cur,kind:"none",typ:hist.length?0:null,why:"Nothing spent yet, so your budget stays."};
 }
 // what next month's share of carried-over overspending will be
+// Lower (or raise) a budget for this month only: the usual amount is kept and comes back
+// when the month rolls over. keep=true changes it for good.
+const usualBudget=m=>typeof m.baseBudget==="number"&&isFinite(m.baseBudget)?c2(m.baseBudget):c2(m.budget);
+function budgetNow(m,v,keep){
+  const o={...m,budget:Math.max(0,c2(v))};
+  if(keep) delete o.baseBudget; else o.baseBudget=usualBudget(m);
+  if(o.baseBudget===o.budget) delete o.baseBudget;
+  return o;
+}
 function nextCarry(m){ return c2((m.carries||[]).filter(c=>c.n>0&&c.left>=0.005).reduce((s,c)=>s+(c.n===1?c.left:c2(c.left/c.n)),0)); }
 const catRef=(k,m)=>k+":"+m.id;
 function allCatsWithKey(){ const out=[]; CARRY_CATS.forEach(k=>(S[k]||[]).forEach(m=>out.push({k,m}))); return out; }
@@ -3930,7 +4320,7 @@ let planUI=null;
 function openPlanNext(){
   const rows=allCatsWithKey().map(({k,m})=>{
     const s=suggestBudget(k,m);
-    return {k,id:m.id,s,amt:s.sync?null:s.amt,on:!s.sync&&Math.abs((s.amt||0)-c2(m.budget))>=0.5};
+    return {k,id:m.id,s,amt:s.sync?null:s.amt,on:!s.sync&&Math.abs((s.amt||0)-usualBudget(m))>=0.5};
   });
   planUI={when:(cycleAhead()||new Date().getDate()<=7)?"now":"next",rows};
   renderPlan();
@@ -4006,7 +4396,7 @@ function planApply(){
     const m=findCat(r.k,r.id); if(!m||r.s.sync) return;
     if(!r.on){ if(u.when==="next") delete m.nextBudget; return; }
     const v=Math.max(0,c2(r.amt));
-    if(u.when==="now"){ delete m.nextBudget; if(Math.abs(v-c2(m.budget))>=0.005){ m.budget=v; n++; } }
+    if(u.when==="now"){ delete m.nextBudget; if(Math.abs(v-usualBudget(m))>=0.005||m.baseBudget!==undefined){ m.budget=v; delete m.baseBudget; n++; } }
     else { m.nextBudget=v; n++; }
   });
   const nextName=cycleStart(1).toLocaleDateString("en-US",{month:"long"});
@@ -4017,8 +4407,10 @@ function planApply(){
   render();
 }
 function planNextHTML(m){
-  return typeof m.nextBudget==="number"&&isFinite(m.nextBudget)&&!syncSource(m)
-    ?`<div class="hint" style="margin-top:3px">Planned for ${esc(cycleStart(1).toLocaleDateString("en-US",{month:"short"}))}: ${fmt(m.nextBudget)}</div>`:"";
+  if(syncSource(m)) return "";
+  const mon=cycleStart(1).toLocaleDateString("en-US",{month:"short"});
+  if(typeof m.nextBudget==="number"&&isFinite(m.nextBudget)) return `<div class="hint" style="margin-top:3px">Planned for ${esc(mon)}: ${fmt(m.nextBudget)}</div>`;
+  return m.baseBudget!==undefined&&usualBudget(m)!==c2(m.budget)?`<div class="hint" style="margin-top:3px">Changed for this month · back to ${fmt(usualBudget(m))} in ${esc(mon)}</div>`:"";
 }
 
 // ---------- rebalance ----------
@@ -4091,7 +4483,8 @@ function rbPlan(){
   };
   const stepDebt=()=>{
     if(!R.debtToMin||left<0.005) return;
-    const extra=S.monthly.filter(b=>(Number(b.minAmt)||0)>0&&payAmt(b)>b.minAmt+0.005).sort((a,b)=>(a.apr||0)-(b.apr||0));
+    const extra=S.monthly.filter(b=>!b.paid&&!noEarlyPay(b)&&(Number(b.debt)||0)>0&&(Number(b.minAmt)||0)>0&&payAmt(b)>b.minAmt+0.005)
+      .map(b=>({...b,apr:effectiveApr(b)})).sort((a,b)=>a.apr-b.apr);
     for(const b of extra){
       if(left<0.005) break;
       const cur=c2(payAmt(b)), take=c2(Math.min(cur-b.minAmt,left)), nv=c2(cur-take);
@@ -4110,20 +4503,32 @@ function rbPlan(){
   let spare=null;
   const spareAmt=gap!==null&&gap>0.5?gap:0;
   if(spareAmt>0.5&&R.spare==="debt"){
-    const t=[...S.monthly.filter(b=>(b.debt||0)>0)].sort((a,b)=>(b.apr||0)-(a.apr||0))[0];
-    if(t){
-      const cur=c2(payAmt(t)), nv=c2(cur+spareAmt);
-      const i0=totalInterest(t.debt,t.apr,cur), i1=totalInterest(t.debt,t.apr,nv);
-      changes.push({type:"bill",ref:"bill:"+t.id,id:t.id,name:t.name,from:cur,to:nv,step:4,
-        why:`Your ${fmt(spareAmt)} spare goes on your highest-APR debt (${t.apr||0}%).${i0!==null&&i1!==null&&i0-i1>0.5?` Saves about ${fmt(i0-i1)} in interest.`:""}`,on:true});
-    } else spare=`You have ${fmt(spareAmt)} spare and no debt to put it on.`;
+    // down the payoff order, never more than what's owed; the rest goes to the next one
+    let pot=c2(spareAmt); const list=payoffOrder().filter(x=>!x.lock), byHand=[], rank={interest:"has your highest rate",score:"is first for your credit score",small:"is your smallest balance"}[payoffRules().goal];
+    for(const t of list){
+      if(pot<0.5) break;
+      const b=t.billId!=null?S.monthly.find(x=>x.id===t.billId):null, live=b&&!b.paid;
+      const cur=live?billLeft(b):0, owed=Math.floor(t.debt*(1+t.apr/1200)*100)/100, add=c2(Math.min(pot,owed-cur));
+      if(add<0.5) continue;
+      const why=`${t===list[0]?`It ${rank}`:"Next in your payoff order"} (${t.apr}%).`;
+      if(live){
+        const from=c2(payAmt(b)), nv=c2(from+add);
+        const i0=totalInterest(t.debt,t.apr,from), i1=totalInterest(Math.max(0,t.debt-add),t.apr,from);
+        changes.push({type:"bill",ref:"bill:"+b.id,id:b.id,name:b.name,from,to:nv,step:4,
+          why:`${fmt(add)} of your spare money, this month only. ${why}${i0!==null&&i1!==null&&i0-i1>0.5?` Saves about ${fmt(i0-i1)} in interest.`:""}`,on:true});
+      } else byHand.push(`${fmt(add)} to ${t.name}`);
+      pot=c2(pot-add);
+    }
+    if(byHand.length) spare=`Send ${byHand.join(", then ")} as an extra payment${byHand.length>1?"s":""}. This month's payment is already made, or no bill is linked.`;
+    else if(!changes.length) spare=`You have ${fmt(spareAmt)} spare and no debt to put it on.`;
+    if(pot>=0.5&&(changes.length||byHand.length)) spare=(spare?spare+" ":"")+`${fmt(pot)} is left after that.`;
   } else if(spareAmt>0.5) spare=R.spare==="savings"?`You have ${fmt(spareAmt)} spare. Move it to savings on payday with "Move money" under +.`:`You have ${fmt(spareAmt)} spare this month.`;
   return {R,income,billTot,catCost,over,overTot,gap,shortBy,need,changes,stillShort:c2(Math.max(0,left)),spare,cats};
 }
 let rbUI=null;
 function openRebalance(){
   obComp=null;
-  rbUI={plan:rbPlan(),rules:false};
+  rbUI={plan:rbPlan(),rules:false,keep:false};
   renderRebalance();
 }
 function rbLine(l,v,cls){ return `<div style="display:flex;justify-content:space-between"><span>${l}</span><span class="${cls||""}">${v}</span></div>`; }
@@ -4180,6 +4585,7 @@ function renderRebalance(){
         ${p.stillShort>0.005?`<div style="font-size:13px;margin-top:10px" class="r">Still short ${fmt(p.stillShort)} after everything the rules allow. Loosen a rule, raise income, or drop a bill.</div>`:""}
         ${p.need>0&&p.changes.some(ch=>ch.step<4)?`<div class="hint" style="margin-top:8px">Ticked changes free up ${fmt(freed)} of the ${fmt(p.need)}.</div>`:""}
         ${p.spare?`<div style="font-size:13px;margin-top:10px">${esc(p.spare)}</div>`:""}
+        ${p.changes.some(ch=>ch.step<4)?`<label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:12px"><input type="checkbox" ${u.keep?"checked":""} onchange="rbUI.keep=this.checked" style="width:18px;height:18px;accent-color:var(--blue)"><span style="font-size:13px">Keep these cuts every month <span class="d">(off: they go back when the month ends)</span></span></label>`:""}
         <a href="#" style="display:block;margin-top:12px;font-size:13px" onclick="event.preventDefault();rbUI.rules=!rbUI.rules;renderRebalance()">${u.rules?"Hide rules":"Rules ⚙"}</a>
         ${u.rules?rules:""}
         <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px">
@@ -4209,8 +4615,8 @@ function rebalanceApply(){
   const snapshot=JSON.stringify(clean);
   const texts=[];
   picked.forEach(ch=>{
-    if(ch.type==="cat"){ const m=findCat(ch.k,ch.id); if(m){ m.budget=c2(ch.to); texts.push(`${ch.name} budget ${fmt(ch.from)} → ${fmt(ch.to)}`); } }
-    else { S.monthly=S.monthly.map(x=>x.id===ch.id?{...x,amt:c2(ch.to),schedAmt:0}:x); texts.push(`${ch.name}: payment ${fmt(ch.from)} → ${fmt(ch.to)}`); }
+    if(ch.type==="cat"){ const m=findCat(ch.k,ch.id); if(m){ S[ch.k]=S[ch.k].map(x=>x.id===ch.id?budgetNow(x,ch.to,u.keep):x); texts.push(`${ch.name} budget ${fmt(ch.from)} → ${fmt(ch.to)}`); } }
+    else { S.monthly=S.monthly.map(x=>x.id!==ch.id?x:u.keep&&ch.step<4?{...x,amt:c2(ch.to),schedAmt:0}:{...x,schedAmt:c2(ch.to)}); texts.push(`${ch.name}: payment ${fmt(ch.from)} → ${fmt(ch.to)}`); }
   });
   S.__undo={snapshot,ts:Date.now(),changes:texts};
   rbUI=null; persist(); checkAlerts(); closeSheet(); render();
@@ -4255,14 +4661,14 @@ function analyzeBudget(){
   { const off=allCatsWithKey().map(({k,m})=>({m,s:suggestBudget(k,m)})).filter(x=>!x.s.sync&&x.s.kind!=="none"&&x.s.kind!=="idle"&&Math.abs(x.s.amt-c2(x.m.budget))>=5);
     if(off.length) recs.push(`• ${off.length} budget${off.length>1?"s don't":" doesn't"} match how you've been spending: ${off.slice(0,4).map(x=>`${esc(x.m.name)} ${fmt(x.m.budget)} → ${fmt(x.s.amt)}`).join(", ")}${off.length>4?", …":""}. Tap 🗓️ Plan to see why and apply.`); }
   // bills paying above minimum (schedAmt) — highlight potential slack
-  const overpay=S.monthly.filter(b=>b.schedAmt>0&&b.schedAmt>b.amt);
+  const overpay=S.monthly.filter(b=>(Number(b.minAmt)||0)>0&&payAmt(b)>b.minAmt+0.005);
   if(overpay.length){
-    const extra=overpay.reduce((s,b)=>s+(b.schedAmt-b.amt),0);
+    const extra=overpay.reduce((s,b)=>s+(payAmt(b)-b.minAmt),0);
     recs.push(`• You're budgeting ${fmt(extra)}/mo above the minimums on ${overpay.length} bill${overpay.length>1?"s":""} (${overpay.map(b=>esc(b.name)).join(", ")}). Good for cutting interest — but if a lean month hits, dropping to minimums frees up that cash.`);
   }
   // high-APR debt
-  const hi=[...S.credit.filter(x=>x.debt>0&&x.apr>=20)].sort((a,b)=>b.apr-a.apr);
-  if(hi.length) recs.push(`• Highest-APR debt: ${esc(hi[0].name)} at ${hi[0].apr}%. Extra dollars there save the most interest.`);
+  const first=payoffOrder().filter(x=>!x.lock)[0];
+  if(first) recs.push(`• Extra dollars go on ${esc(first.name)} (${first.apr}% APR), first in your payoff order on the Debt tab.`);
   // savings check
   if(c.savingsTotal<monthBudget) recs.push(`• Emergency cushion (${fmt(c.savingsTotal)}) is under one month of expenses (${fmt(monthBudget)}). Building it up protects the rest of this plan.`);
   const body=recs.length?recs.join("<br><br>"):"Everything looks balanced — no red flags in your current budget.";
@@ -4444,8 +4850,9 @@ function aiSnapshot(){
   return {
     monthlyBills:c.mTotal, variableBudget:c.miscBudget, incomeLeanMonth:c.monthNetMin, incomeFullMonth:c.monthNetMax,
     savings:c.savingsTotal, totalDebt:c.totalDebt,
-    cards:S.credit.map(x=>({name:x.name,balance:x.debt||0,apr:x.apr||0,limit:x.limit||0})),
-    bills:S.monthly.map(b=>({name:b.name,minimum:b.minAmt||b.amt||0,budgeted:payAmt(b),recommended:recommendPay(b),balance:b.debt||0,apr:b.apr||0})),
+    cards:S.credit.map(x=>({name:x.name,balance:x.debt||0,apr:effectiveApr(x),limit:x.limit||0})),
+    payoffOrder:payoffOrder().map(x=>x.name+(x.lock?" (on its own schedule, don't pay early)":"")),
+    bills:S.monthly.map(b=>({name:b.name,minimum:b.minAmt||b.amt||0,budgeted:payAmt(b),recommended:recommendPay(b),balance:b.debt||0,apr:effectiveApr(b)})),
     categories:{misc:cat(S.misc),health:cat(S.health),transportation:cat(S.transport)},
   };
 }
@@ -4536,7 +4943,7 @@ function subMenu(title,opts){
 function addPick(kind){
   if(kind==="bill") return subMenu("Add bill",[{label:"Monthly bill",act:"closeSheet();openEdit('monthly',null)"},{label:"Annual bill",act:"closeSheet();openEdit('annual',null)"}]);
   if(kind==="job"){ closeSheet(); addJob(); const j=S.jobs[S.jobs.length-1]; openJobEdit(j.id); return; }
-  if(kind==="account") return subMenu("Add account",[{label:"Bank account",act:"closeSheet();openEdit('cash',null)"},{label:"Credit card",act:"closeSheet();openEdit('credit',null)"},{label:"Budget item",act:"addPick('budgetitem')"}]);
+  if(kind==="account") return subMenu("Add account",[{label:"Bank account",act:"closeSheet();openEdit('cash',null)"},{label:"Investment account",act:"closeSheet();openEdit('invest',null)"},{label:"Credit card",act:"closeSheet();openEdit('credit',null)"},{label:"Budget item",act:"addPick('budgetitem')"}]);
   if(kind==="budgetitem") return subMenu("Add budget item",[{label:"Misc category",act:"closeSheet();openEdit('misc',null)"},{label:"Health category",act:"closeSheet();openEdit('health',null)"},{label:"Transportation category",act:"closeSheet();openTransportAdd()"}]);
   if(kind==="debt") return subMenu("Add debt",[{label:"Credit card",act:"closeSheet();openEdit('credit',null)"},{label:"Loan or personal",act:"closeSheet();openEdit('monthly',null)"}]);
   if(kind==="expense") return openExpenseFlow();
@@ -4679,7 +5086,7 @@ function payBillEntry(kind,id){
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="menu" style="padding:16px">
         <div style="font-weight:700;font-size:15px;margin-bottom:4px">Pay ${esc(b.name)}</div>
-        <div class="hint" style="margin-bottom:12px">${kind==="monthly"?(b.due?"Due the "+ord(b.due):"No due date"):("Due "+fmtDate(b.date))}${b.debt>0?` · owes ${fmt(b.debt)}`:""}${kind==="monthly"&&billPaidPart(b)>0?` · ${fmt(billPaidPart(b))} of ${fmt(payAmt(b))} already paid`:""}</div>
+        <div class="hint" style="margin-bottom:12px">${kind==="monthly"?(b.due?"Due the "+ord(b.due):"No due date"):(isDay(b.date)?"Due "+fmtDate(b.date):"No set date")}${b.debt>0?` · owes ${fmt(b.debt)}`:""}${kind==="monthly"&&billPaidPart(b)>0?` · ${fmt(billPaidPart(b))} of ${fmt(payAmt(b))} already paid`:""}</div>
         ${fld("Amount","pbAmt","number",due,`enterkeyhint="done" onkeydown="if(event.key==='Enter'){event.preventDefault();savePayBill()}" oninput="fSetNum('amt',this.value)"`)}
         <label class="fld" style="margin:10px 0"><span>Pay from</span>
           <select onchange="F.from=this.value">
@@ -4700,8 +5107,10 @@ function payBillEntry(kind,id){
 function savePayBill(){
   const amt=Number(F.amt||0); if(!(amt>0)){ alert("Enter an amount."); return; }
   if(!F.from){ alert("Choose an account to pay from."); return; }
-  checkpoint();
   const {kind,id}=editing; const b=S[kind].find(x=>x.id===id);
+  const owes=Number(b.debt)||0;
+  if(owes>0&&amt>owes+0.005&&!confirm(`${b.name} only owes ${fmt(owes)}. Pay ${fmt(amt)} anyway?`)) return;
+  checkpoint();
   const [pk,pidRaw]=F.from.split(":"); const pid=Number(pidRaw);
   if(pk==="cash"){
     const a=S.cash.find(x=>x.id===pid);
@@ -4715,20 +5124,16 @@ function savePayBill(){
     if(cc.link) propagateLink(cc.link,nd);
     addLog({name:cc.name,action:"charged",delta:amt,cat:"credit"});
   }
-  // reduce this bill's own balance if it carries one, and optionally mark paid
-  let newDebt=null;
+  // Lower what's owed first, so a payoff shows up on the Debt tab, Accounts and the bill
+  // list at the same time, then mark it paid. Paying a card with itself changes nothing.
+  const own=cardNamed(b);
+  if(!(own&&F.from==="credit:"+own.id)) lowerDebt(kind,b,amt);
   S[kind]=S[kind].map(x=>{
     if(x.id!==id) return x;
-    const nx={...x};
-    if((nx.debt||0)>0){ nx.debt=Math.max(0,Math.round((nx.debt-amt)*100)/100); newDebt=nx.debt; }
-    if(F.markPaid) nx.paid=true;
-    else if(kind==="monthly"&&!nx.paid) nx.paidPart=Math.round(((Number(nx.paidPart)||0)+amt)*100)/100;
-    return nx;
+    if(F.markPaid) return {...x,paid:true};
+    return kind==="monthly"&&!x.paid?{...x,paidPart:Math.round(((Number(x.paidPart)||0)+amt)*100)/100}:x;
   });
   if(F.markPaid) syncAnnualPaid(kind,id);
-  // a bill that shares a link with a card/loan updates that record too — so a payoff
-  // shows up on the Debt tab, Accounts, and the bill list at the same time
-  if(newDebt!==null&&b.link) propagateLink(b.link,newDebt);
   addLog({name:b.name,action:"paid",delta:-amt,cat:kind});
   persist(); checkAlerts(); closeSheet(); render();
   undoToast(`Paid ${b.name} · ${fmt(amt)}`);
@@ -4910,7 +5315,7 @@ function openBackup(){
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="menu" style="padding:16px;max-height:88vh;overflow-y:auto">
         <div style="font-weight:700;font-size:15px;margin-bottom:10px">Backup &amp; restore</div>
-        ${auto?`<div class="hint" style="margin-bottom:8px">Automatic backups go to <b>Documents/Ledger</b> (My Files): weekly, on Start next month, at each new month and before a restore. The newest 8 are kept. Last backup: <b>${agoText(lastBackupAt())}</b>.</div>
+        ${auto?`<div class="hint" style="margin-bottom:8px">Automatic backups go to <b>Documents/Ledger</b> (My Files): once a day, on Start next month, at each new month and before a restore. The newest 14 are kept, plus the last 6 month closes. Last backup: <b>${agoText(lastBackupAt())}</b>.</div>
         <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
           <button class="btn" style="width:auto" onclick="backupNow()">Back up now</button>
           <button class="btn ghost" style="width:auto" onclick="doSaveFile()">Save a copy elsewhere…</button>
@@ -5207,7 +5612,7 @@ window.ledgerBankResult=function(o){
 
 // ---------- Update balances: every account on one list ----------
 const UB_GROUPS=[["cash","Bank accounts","amt"],["credit","Credit cards · owed","debt"],["monthly","Loans · owed","debt"],["invest","Investments","amt"]];
-function ubItems(k){ return k==="monthly"?S.monthly.filter(b=>(b.debt||0)>0):(S[k]||[]); }
+function ubItems(k){ return k==="monthly"?ownLoans(S):(S[k]||[]); }
 function openUpdateBalances(){
   editing={tab:"balances"};
   F={vals:{}};
@@ -5448,7 +5853,9 @@ function monthRows(){
   rows.forEach(r=>{ const inc=incomeFor(S,r.key); if(inc.c||!r.inc) r.inc=inc; });
   return rows;
 }
-const rowSpent=r=>c2((r.cats||[]).reduce((s,c)=>s+(c.s||0),0));
+// overspending carried in was already counted in the month it was spent
+const catSpent=c=>Math.max(0,c2((Number(c.s)||0)-(Number(c.ci)||0)));
+const rowSpent=r=>c2((r.cats||[]).reduce((s,c)=>s+catSpent(c),0));
 const rowBudget=r=>c2((r.cats||[]).reduce((s,c)=>s+(c.b||0),0));
 const rowBills=r=>c2((r.bills||[]).reduce((s,b)=>s+(b.a||0),0));
 const rowBillsPaid=r=>c2((r.bills||[]).filter(b=>b.p).reduce((s,b)=>s+(b.a||0),0));
@@ -5457,10 +5864,10 @@ function vsLastHTML(key,m){
   const prev=(S.history||[]).find(h=>h.key===pk);
   const pc=prev&&(prev.cats||[]).find(c=>c.k===key&&(c.id===m.id||c.n===m.name));
   if(!pc) return "";
-  const d=c2((m.spent||0)-(pc.s||0));
+  const was=catSpent(pc), d=c2(Math.max(0,(m.spent||0)-carryIn(m))-was);
   const nm=monthNameOf(pk,{month:"short"});
-  if(Math.abs(d)<0.005) return `<div class="hint" style="margin-top:3px">Same as ${nm} (${fmt(pc.s)})</div>`;
-  return `<div class="hint" style="margin-top:3px">${d>0?"▲":"▼"} ${fmt(Math.abs(d))} ${d>0?"more":"less"} than ${nm} (${fmt(pc.s)})</div>`;
+  if(Math.abs(d)<0.005) return `<div class="hint" style="margin-top:3px">Same as ${nm} (${fmt(was)})</div>`;
+  return `<div class="hint" style="margin-top:3px">${d>0?"▲":"▼"} ${fmt(Math.abs(d))} ${d>0?"more":"less"} than ${nm} (${fmt(was)})</div>`;
 }
 // small inline SVG charts, coloured from the theme
 function lineChartSVG(vals,labels,color){
@@ -5484,6 +5891,9 @@ function pairBarsSVG(a,b,labels,ca,cb,aria){
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(aria)}">${g}</svg>`;
 }
 const legend=(items)=>`<div style="display:flex;gap:12px;font-size:11px;color:var(--dim);margin:2px 0 8px">${items.map(([c,t])=>`<span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${c};margin-right:4px"></span>${t}</span>`).join("")}</div>`;
+// a month closed before net worth counted each account once can't be compared with one after
+const sameCount=(a,b)=>(a.v||1)===(b.v||1);
+const oldCountNote=rows=>rows.some(r=>!r.v)&&worth(S).twice.length?`<div class="hint" style="margin-bottom:8px">Months closed before this update counted ${worth(S).twice.length} account${worth(S).twice.length>1?"s":""} twice, so their net worth reads high.</div>`:"";
 let pastSel=null;
 function openPastMonths(key){
   const rows=monthRows();
@@ -5494,7 +5904,7 @@ function openPastMonths(key){
   const list=[...rows].reverse().map((r,i,arr)=>{
     const prev=arr[i+1];
     const sp=rowSpent(r), bud=rowBudget(r);
-    const dNw=prev?c2(r.nw-prev.nw):null;
+    const dNw=prev&&sameCount(prev,r)?c2(r.nw-prev.nw):null;
     return `<div class="row-item" onclick="openPastMonths('${r.key}')">
       <div style="flex:1;min-width:0">
         <div class="name">${monthNameOf(r.key)}${r.live?' <span class="chip">so far</span>':""}</div>
@@ -5511,7 +5921,7 @@ function openPastMonths(key){
         </div>
         ${only?`<div class="hint" style="margin-bottom:10px">Ledger keeps a record of each month when it closes (when you tap Start next month, or on the 1st). Your first one shows up after this month ends.</div>`:""}
         <div class="sec">Net worth</div>
-        ${lineChartSVG(recent.map(r=>r.nw||0),lab,"var(--green)")}
+        ${oldCountNote(recent)}${lineChartSVG(recent.map(r=>r.nw||0),lab,"var(--green)")}
         <div class="sec">Spending vs budget</div>
         ${legend([["var(--amber)","Spent"],["var(--line)","Budget"]])}
         ${pairBarsSVG(recent.map(rowSpent),recent.map(rowBudget),lab,"var(--amber)","var(--line)","Spending vs budget by month")}
@@ -5529,8 +5939,8 @@ function renderPastMonth(rows){
   const cats=CARRY_CATS.map(k=>{
     const list=(r.cats||[]).filter(c=>c.k===k); if(!list.length) return "";
     return `<div class="sec">${CAT_LABEL[k]}</div>`+list.map(c=>{
-      const p=pcat(c), d=p?c2((c.s||0)-(p.s||0)):null;
-      return `<div class="logrow"><span style="flex:1;min-width:0">${esc(c.n)}${d!==null&&Math.abs(d)>=0.005?` <span class="${d>0?"r":"g"}" style="font-size:11px">${d>0?"▲":"▼"}${fmt(Math.abs(d))}</span>`:""}</span><span class="mono ${c.b>0&&c.s>c.b?"r":"d"}">${fmt(c.s)}${c.b>0?" / "+fmt(c.b):""}</span></div>`;
+      const p=pcat(c), d=p?c2(catSpent(c)-catSpent(p)):null;
+      return `<div class="logrow"><span style="flex:1;min-width:0">${esc(c.n)}${d!==null&&Math.abs(d)>=0.005?` <span class="${d>0?"r":"g"}" style="font-size:11px">${d>0?"▲":"▼"}${fmt(Math.abs(d))}</span>`:""}</span><span class="mono ${c.b>0&&c.s>c.b?"r":"d"}">${fmt(catSpent(c))}${c.ci>0?` + ${fmt(c.ci)} carried`:""}${c.b>0?" / "+fmt(c.b):""}</span></div>`;
     }).join("");
   }).join("");
   const tmm={};
@@ -5555,7 +5965,7 @@ function renderPastMonth(rows){
         ${krow("Net pay from paystubs",r.inc&&r.inc.c?fmt(r.inc.n)+` (${r.inc.c} stub${r.inc.c>1?"s":""})`:"none entered","g")}
         ${krow("Cash",fmt(r.cash))}${r.inv?krow("Investments",fmt(r.inv)):""}
         ${krow("Debt",fmt(r.debt),"r")}
-        ${krow("Net worth",fmt(r.nw)+(prev?` (${r.nw-prev.nw>=0?"+":""}${fmt(c2(r.nw-prev.nw))})`:""),r.nw>=0?"g":"r",true)}
+        ${krow("Net worth",fmt(r.nw)+(prev&&sameCount(prev,r)?` (${r.nw-prev.nw>=0?"+":""}${fmt(c2(r.nw-prev.nw))})`:""),r.nw>=0?"g":"r",true)}
         ${cats||'<div class="hint">No spending categories.</div>'}
         ${topm?`<div class="sec">Top merchants (from receipts)</div>${topm}`:""}
         ${bills?`<div class="sec">Bills</div>${bills}`:""}
@@ -5784,7 +6194,7 @@ function archiveExpiredSchedules(){
     const oldEntries=j.schedule.filter(e=>e.date && new Date(e.date+"T12:00")<periodStart);
     if(oldEntries.length){
       const gross=scheduleGrossFor(j,oldEntries);
-      j.scheduleArchive=[{id:Date.now()+Math.random(),ts:Date.now(),endedBefore:periodStart.toISOString().slice(0,10),entries:oldEntries,gross,net:gross*(1-(j.pct||0)/100)},...(j.scheduleArchive||[])].slice(0,60);
+      j.scheduleArchive=[{id:Date.now()+Math.random(),ts:Date.now(),endedBefore:ymd(periodStart),entries:oldEntries,gross,net:gross*(1-(j.pct||0)/100)},...(j.scheduleArchive||[])].slice(0,60);
       j.schedule=j.schedule.filter(e=>!(e.date && new Date(e.date+"T12:00")<periodStart));
       changed=true;
     }
@@ -5850,7 +6260,7 @@ function openSchedule(jid){
       </div>
     </div>`;
 }
-function schedAdd(jid){ const t=new Date().toISOString().slice(0,10); const j=S.jobs.find(x=>x.id===jid); const o=jobLabelOptions(j); S.jobs=S.jobs.map(x=>x.id!==jid?x:{...x,schedule:[...(x.schedule||[]),{date:t,label:o[0]?.name||"Base",hours:0}]}); persist(); openSchedule(jid); }
+function schedAdd(jid){ const t=ymd(new Date()); const j=S.jobs.find(x=>x.id===jid); const o=jobLabelOptions(j); S.jobs=S.jobs.map(x=>x.id!==jid?x:{...x,schedule:[...(x.schedule||[]),{date:t,label:o[0]?.name||"Base",hours:0}]}); persist(); openSchedule(jid); }
 function schedDel(jid,i){ S.jobs=S.jobs.map(x=>x.id!==jid?x:{...x,schedule:x.schedule.filter((_,k)=>k!==i)}); persist(); openSchedule(jid); }
 function schedSet(jid,i,k,v){
   S.jobs=S.jobs.map(x=>x.id!==jid?x:{...x,schedule:x.schedule.map((e,k2)=>k2===i?{...e,[k]:k==="hours"?(parseFloat(v)||0):v}:e)});
@@ -5937,11 +6347,26 @@ function bar(pct,color){ return `<div class="bar"><div style="width:${Math.min(1
 function krow(label,value,cls="",big=false,top=false){
   return `<div class="krow ${big?"big":""} ${top?"top":""}"><div class="kl">${label}</div><div class="kv ${cls}">${value}</div></div>`;
 }
+// "Payday", or the date when it's looking past today's payday to the next one
+const untilName=c=>c.until&&c.payday&&dayDiff(c.until,c.payday)!==0?c.until.toLocaleDateString("en-US",{month:"short",day:"numeric"}):"Payday";
+function safeHTML(c){
+  const line=(l,v,cls)=>`<div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:3px 0"><span>${l}</span><span class="mono ${cls||""}">${v}</span></div>`;
+  return line("Extra cash (savings and minimums out)",fmt(c.totalToSpend))
+    +line(`− Bills due by ${untilName(c)==="Payday"?"payday":untilName(c)}`,fmt(c.dueBeforeTotal))
+    +(c.setAside.length?line("− Set aside",fmt(c.setAsideTotal))+c.setAside.map(x=>`<div class="hint" style="display:flex;justify-content:space-between;padding-left:12px"><span>${esc(x.name)} · for ${esc(x.cat)}</span><span class="mono">${fmt(x.amt)}</span></div>`).join(""):"")
+    +line("− Left in this month's budgets",fmt(c.miscLeft))
+    +`<div style="border-top:1px solid var(--line);margin-top:4px;padding-top:4px;font-weight:700">${line(`Safe till ${untilName(c)==="Payday"?"payday":untilName(c)}`,fmt(c.afterBills),c.afterBills>=0?"g":"r")}</div>`;
+}
+function safeInfo(){
+  const c=calc();
+  INFO.safe={t:"Safe to spend",b:safeHTML(c)+(untilName(c)!=="Payday"?`<div style="margin-top:8px">Today's paycheck is in or due today, so this looks ahead to the next one.</div>`:"")};
+  infoPop("safe");
+}
 function hdrStatsHTML(c){
   return `
     <div><div class="stat-l">Spendable Cash</div><div class="stat-v ${c.totalToSpend>=0?"g":"r"}">${fmt(c.totalToSpend)}</div></div>
-    <div><div class="stat-l">Due By Payday</div><div class="stat-v ${c.dueBeforeTotal>0?"a":"g"}">${fmt(c.dueBeforeTotal)}</div></div>
-    <div onclick="alert('Safe till payday is your spendable cash, minus bills due before payday, minus what is left in your budget categories.')"><div class="stat-l">Safe Till Payday</div><div class="stat-v ${c.afterBills>=0?"g":"r"}">${fmt(c.afterBills)}</div></div>
+    <div onclick="safeInfo()"><div class="stat-l">Due By ${untilName(c)}</div><div class="stat-v ${c.dueBeforeTotal>0?"a":"g"}">${fmt(c.dueBeforeTotal)}</div></div>
+    <div onclick="safeInfo()"><div class="stat-l">Safe Till ${untilName(c)}</div><div class="stat-v ${c.afterBills>=0?"g":"r"}">${fmt(c.afterBills)}</div></div>
     <div><div class="stat-l">Total Cash</div><div class="stat-v">${fmt(c.cashTotal)}</div></div>
     <div><div class="stat-l">Total Debt</div><div class="stat-v r">${fmt(c.totalDebt)}</div></div>
     <div><div class="stat-l">Net Worth</div><div class="stat-v ${c.netWorth>=0?"g":"r"}">${fmt(c.netWorth)}</div></div>`;
@@ -6016,8 +6441,8 @@ function jobsListHTML(c){
 }
 
 function budgetTab(c){
-  const dueList=c.dueBefore.map(b=>`<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--dim);padding:2px 0 2px 12px">
-    <span>${esc(b.name)}${b.autopay?' <span class="g">· autopay</span>':""} <span class="${billDaysLeft(b)<0&&!b.paid?"r":"d"}">(the ${ord(billDateIn(b,cycleStart(b.paid?1:0)).getDate())})</span></span><span class="mono">${fmt(b.paid?c.eff(b):billLeft(b))}</span></div>`).join("");
+  const dueList=c.dueList.map(x=>`<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--dim);padding:2px 0 2px 12px">
+    <span>${esc(x.name)}${x.auto?' <span class="g">· autopay</span>':""}${x.annual?' <span class="b">· annual</span>':""} <span class="${x.late?"r":"d"}">(${x.when?x.when.toLocaleDateString("en-US",{month:"short",day:"numeric"}):"no date"}${x.late?", late":""})</span></span><span class="mono">${fmt(x.amt)}</span></div>`).join("");
   const catRow=(key,m)=>{
     const pct=m.budget?(m.spent/m.budget)*100:0;
     return `<div style="margin-bottom:12px;cursor:pointer" onclick="openEdit('${key}',${m.id})">
@@ -6053,15 +6478,16 @@ function budgetTab(c){
       ${c.paydayInfo&&c.paydayInfo.job?`<div class="hint" style="margin-top:2px">${esc(c.paydayInfo.job.name)}${c.paydayInfo.job.title?" · "+esc(c.paydayInfo.job.title):""}</div>`:""}`
       :`<div class="hint">Add a job with a first payday under Jobs → Edit to track your payday countdown.</div>`}
     <div style="margin-top:12px">
-      ${c.payday?krow(`Bills due before payday (${c.dueBefore.length})`,fmt(c.dueBeforeTotal),"a")+dueList:""}
+      ${c.payday?krow(`Bills due by ${untilName(c)==="Payday"?"payday":untilName(c)} (${c.dueList.length})`,fmt(c.dueBeforeTotal),"a")+dueList:""}
       ${krow(`<span style="cursor:pointer" onclick="infoPop('duemonth')">${c.dueLabel} ⓘ</span>`,fmt(c.dueThisMonth),"a")}
       ${c.monthSettled?`<div class="hint" style="margin:-4px 0 6px">This month is settled — all bills paid and the last paycheck's in, so you're seeing what's coming next month.</div>`:""}
       ${krow(`<span style="cursor:pointer" onclick="infoPop('monthbudget')">Monthly budget · bills + spending ⓘ</span>`,fmt(c.mTotal+c.miscBudget),"b")}
       ${krow(`<span style="cursor:pointer" onclick="infoPop('yearspend')">Est. spending this year ⓘ</span>`,fmt(c.yearSpendEst),"b")}
-      ${krow("Misc budget left",fmt(c.miscLeft))}
+      ${krow("Left in spending budgets",fmt(c.miscLeft))}
       ${krow("Cash (savings excluded)",fmt(c.spendCash))}
       ${krow("Savings",fmt(c.savingsTotal),"p")}
       ${krow(`<span style="cursor:pointer" onclick="infoPop('spend')">Total Extra Cash Available ⓘ</span>`,fmt(c.totalToSpend),c.totalToSpend>=0?"g":"r",true,true)}
+      ${krow(`<span style="cursor:pointer" onclick="safeInfo()">Safe till ${untilName(c)==="Payday"?"payday":untilName(c)} ⓘ</span>`,fmt(c.afterBills),c.afterBills>=0?"g":"r",true)}
     </div>
     <div style="display:flex;gap:8px;margin-top:12px">
       <button class="btn ghost" style="flex:1" onclick="analyzeBudget()">📊 Analyze</button>
@@ -6103,7 +6529,7 @@ function budgetTab(c){
 }
 
 function monthlyTab(c){
-  if(!S.monthly.length) return `<div class="empty">No monthly bills yet.<br>Tap + to add your first one.</div>`;
+  if(!S.monthly.length) return lateHTML()+`<div class="empty">No monthly bills yet.<br>Tap + to add your first one.</div>`;
   const off=S.viewMonthOffset||0;
   const monthName=monthLabelFor(off);
   const viewBase=cycleStart(off);
@@ -6113,7 +6539,7 @@ function monthlyTab(c){
       <button class="chk ${b.paid?"on":""}" onclick="event.stopPropagation();togglePaid('monthly',${b.id})">${b.paid?"✓":""}</button>
       <div style="flex:1;min-width:0">
         <div class="name" style="${b.paid?"text-decoration:line-through;opacity:.55":""}">${esc(b.name)}${b.link?'<span class="lnk">⟲</span>':""}${b.acct?`<span class="chip">${esc(b.acct)}</span>`:""}${b.autopay?'<span class="chip g">Autopay</span>':""}</div>
-        <div class="sub">${b.due?"Due "+monthShort()+" "+ord(billDateIn(b,viewBase).getDate()):"No due date"}${b.debt>0?` <span class="r">· owes ${fmt(b.debt)}</span>`:""}${(b.minAmt>0&&payAmt(b)-b.minAmt>0.005)?` <span class="d">· min ${fmt(b.minAmt)}</span>`:""}${(!(Number(b.amt||0)>0)&&!(b.schedAmt>0)&&b.minAmt>0)?' <span class="b">· recommended</span>':""}${b.fromAnnual?' <span class="chip">Annual</span>':""}</div>
+        <div class="sub">${b.due?"Due "+monthShort()+" "+ord((off===0?billDueNow(b):billDateIn(b,viewBase)).getDate()):"No due date"}${b.debt>0?` <span class="r">· owes ${fmt(b.debt)}</span>`:""}${(b.minAmt>0&&payAmt(b)-b.minAmt>0.005)?` <span class="d">· min ${fmt(b.minAmt)}</span>`:""}${(!(Number(b.amt||0)>0)&&!(b.schedAmt>0)&&b.minAmt>0)?' <span class="b">· recommended</span>':""}${b.fromAnnual?' <span class="chip">Annual</span>':""}</div>
         ${off===0?apFlagHTML("monthly",b):""}
         ${off===0&&!b.paid&&billPaidPart(b)>0?`<div style="font-size:11px;color:var(--green);margin-top:2px">Paid ${fmt(billPaidPart(b))} early · ${fmt(billLeft(b))} left</div>`:""}
         ${b.schedAmt>0?`<div style="font-size:11px;color:var(--amber);margin-top:2px">⏱ Scheduled ${fmt(b.schedAmt)}${b.schedDate?" on "+fmtDate(b.schedDate):""}</div>`:""}
@@ -6141,7 +6567,7 @@ function monthlyTab(c){
       <button class="btn ghost" style="width:auto;padding:5px 12px;font-size:12px" onclick="resetMonthBills()">Reset ↺</button>
     </div>
     ${bar(((c.mTotal-c.mLeft)/(c.mTotal||1))*100,"var(--green)")}
-    <div style="height:10px"></div>${off===0?recurNudgeHTML():""}<div class="hint" style="margin:0 0 10px">✓ marks a bill paid without moving money. To take it out of an account, use + → Pay a bill.</div>${rows}
+    <div style="height:10px"></div>${off===0?lateHTML()+recurNudgeHTML():""}<div class="hint" style="margin:0 0 10px">✓ marks a bill paid without moving money. To take it out of an account, use + → Pay a bill.</div>${rows}
     ${c.mDebt>0?`<div class="mono d" style="margin-top:12px;font-size:12px">Total outstanding debt: <span class="r">${fmt(c.mDebt)}</span></div>`:""}`;
 }
 // Stepping the viewed month is just a view change — fully reversible, both directions,
@@ -6157,52 +6583,45 @@ function jumpToCurrentMonth(){ S.viewMonthOffset=0; persist(); render(); }
 function advanceMonthPrompt(){
   const allPaid=S.monthly.every(b=>b.paid);
   const msg=allPaid?"Start next month? Every bill resets to unpaid and spending budgets reset for the new cycle. You can undo this from the profile menu."
-                   :"Not all bills are paid yet. Start next month anyway? Unpaid bills will reset. You can undo this from the profile menu.";
+                   :"Not all bills are paid yet. Start next month anyway? The unpaid ones stay on the Monthly tab as late. You can undo this from the profile menu.";
   if(confirm(msg)) advanceMonth();
 }
 
 function annualTab(c){
   if(!S.annual.length) return `<div class="empty">No annual bills yet.<br>Tap + to add one.</div>`;
-  const rows=[...S.annual].sort((a,b)=>a.date.localeCompare(b.date)).map(b=>`
+  const yr=String(new Date().getFullYear());
+  const when=b=>isDay(b.date)?new Date(b.date+"T12:00").toLocaleDateString("en-US",b.date.slice(0,4)===yr?{month:"short",day:"numeric"}:{month:"short",day:"numeric",year:"numeric"}):"No set date";
+  const row=b=>`
     <div class="row-item" onclick="openEdit('annual',${b.id})">
       <button class="chk ${b.paid?"on":""}" onclick="event.stopPropagation();togglePaid('annual',${b.id})">${b.paid?"✓":""}</button>
       <div style="flex:1">
         <div class="name" style="${b.paid?"text-decoration:line-through;opacity:.55":""}">${esc(b.name)}${b.autopay?'<span class="chip g">Autopay</span>':""}</div>
-        <div class="sub">${new Date(b.date+"T12:00").toLocaleDateString("en-US",(b.date||"").slice(0,4)===String(new Date().getFullYear())?{month:"short",day:"numeric"}:{month:"short",day:"numeric",year:"numeric"})}${b.lastPaid?` <span class="d">· paid ${fmtDate(b.lastPaid)}</span>`:""}${b.recur===false?' <span class="chip">One time</span>':""}</div>
+        <div class="sub">${when(b)}${b.lastPaid?` <span class="d">· paid ${fmtDate(b.lastPaid)}</span>`:""}${b.recur===false?' <span class="chip">One time</span>':""}</div>
         ${apFlagHTML("annual",b)}
       </div>
       <div style="display:flex;align-items:center;gap:8px">${b.url?`<button class="btn ghost" style="padding:5px 9px;font-size:13px" onclick="openExt('${esc(b.url)}',event)">↗</button>`:""}<div class="amt" style="${b.paid?"opacity:.5":""}">${fmt(b.amt)}</div></div>
-    </div>`).join("");
+    </div>`;
+  const by=(a,b)=>(a.date||"9999").localeCompare(b.date||"9999")||String(a.name).localeCompare(String(b.name));
+  const must=S.annual.filter(b=>!b.optional).sort(by), opt=S.annual.filter(b=>b.optional).sort(by);
+  const dated=must.filter(b=>isDay(b.date)), open=must.filter(b=>!isDay(b.date));
   return `
     <div class="mono d" style="font-size:13px;margin:6px 0 12px">${fmt(c.aLeft)} left of ${fmt(c.aTotal)} this year</div>
     ${bar(Math.max(0,((c.aTotal-c.aLeft)/(c.aTotal||1))*100),"var(--green)")}
-    <div style="height:14px"></div><div class="hint" style="margin:0 0 10px">✓ marks a bill paid without moving money. To take it out of an account, use + → Pay a bill.</div>${rows}`;
+    <div style="height:14px"></div><div class="hint" style="margin:0 0 10px">✓ marks a bill paid without moving money. To take it out of an account, use + → Pay a bill.</div>
+    ${dated.map(row).join("")}
+    ${open.length?`<div class="sec">No set date</div>${open.map(row).join("")}`:""}
+    ${opt.length?`<div class="sec" style="margin-top:16px">Optional · ${fmt(c.aOpt)} a year</div>
+      <div class="hint" style="margin:0 0 8px">Not in the total above. Skipping all of these saves ${fmt(c.aOpt)} a year, about ${fmt(c.aOpt/12)} a month.</div>${opt.map(row).join("")}`:""}`;
 }
 
 let debtSort="payoff";
 function setDebtSort(v){ debtSort=v; render(true); }
 function debtTab(c){
-  const cards=S.credit.filter(x=>x.debt>0).map(x=>({...x,kind:"credit",type:"Card"}));
-  const loans=S.monthly.filter(b=>(b.debt||0)>0&&!b.link).map(b=>({...b,kind:"monthly",type:"Loan",apr:b.apr||0}));
-  let all=[...cards,...loans];
+  const all=debtList(), R=payoffRules(), target=scoreTarget();
   if(!all.length) return `<div class="empty">No debt tracked. 🎉<br>Card debts and loan balances show here.</div>`;
-  // Recommended order: what each debt actually costs you per month (balance × APR),
-  // with a bump for balances you could clear quickly — those free up cash flow fast.
-  const monthlyBleed=x=>(x.debt||0)*(effectiveApr(x)||0)/1200;
-  const quickWin=x=>{
-    const pay=x.kind==="monthly"?payAmt(x):0;
-    if(pay<=0) return false;
-    const n=payoffMonths(x.debt,x.apr||0,pay);
-    return n!==null&&n<=3;
-  };
-  const payoffScore=x=>{
-    let score=monthlyBleed(x);
-    if(quickWin(x)) score+=1000;                 // clearable in ~3 months → do it now
-    if((x.debt||0)>0&&(x.apr||0)===0) score+=0;  // 0% debt has no urgency
-    return score;
-  };
+  const quickWin=x=>{ const n=!x.lock&&x.pay>0?payoffMonths(x.debt,x.apr,x.pay):null; return n!==null&&n<=3; };
   const sorters={
-    payoff:(a,b)=>payoffScore(b)-payoffScore(a)||b.apr-a.apr,
+    payoff:payoffCmp(R.goal),
     name:(a,b)=>a.name.localeCompare(b.name),
     amtHigh:(a,b)=>b.debt-a.debt,
     amtLow:(a,b)=>a.debt-b.debt,
@@ -6211,14 +6630,20 @@ function debtTab(c){
   };
   all.sort(sorters[debtSort]||sorters.payoff);
   const totalDebt=all.reduce((s,x)=>s+x.debt,0);
-  const mi=all.reduce((s,x)=>s+x.debt*(x.apr||0)/100/12,0);
+  const mi=all.reduce((s,x)=>s+x.debt*x.apr/1200,0);
+  const po=debtSort==="payoff", free=all.filter(x=>!x.lock), lead=po&&free[0]?free[0]:null;
+  const plans={}; if(po) Object.keys(PAYOFF_GOALS).forEach(g=>{ plans[g]=payoffPlan(g,R.extra); });
+  const plan=plans[R.goal]||null;
+  const inMonths=n=>monthNameOf(addMonthsKey(monthKeyNow(),n),{month:"short",year:"numeric"});
   const row=(x,i)=>{
-    const m=x.debt*(x.apr||0)/100/12;
+    const m=x.debt*x.apr/1200, need=overTarget(x), out=plan&&plan.done[x.key];
     return `<div class="row-item" style="border-left:3px solid ${x.apr>20?"var(--red)":x.apr>0?"var(--amber)":"var(--green)"}" onclick="openEdit('${x.kind}',${x.id})">
-      ${debtSort==="payoff"?`<div class="mono d" style="font-size:18px;font-weight:700;width:24px">${i+1}</div>`:""}
+      ${po&&!x.lock?`<div class="mono d" style="font-size:18px;font-weight:700;width:24px">${i+1}</div>`:""}
       <div style="flex:1;min-width:0">
         <div class="name">${esc(x.name)}${x.last4?` <span class="mono d" style="font-size:11px">••${esc(x.last4)}</span>`:""}${x.link?'<span class="lnk">⟲</span>':""}<span class="chip">${x.type}</span>${apOnDebt(x)?'<span class="chip g">Autopay</span>':""}${x.hcat?`<span class="chip p">${esc(titleCase(x.hcat))}</span>`:""}</div>
-        <div class="sub">${x.apr||0}% APR${m>0.01?` <span class="a">· ~${fmt(m)}/mo interest</span>`:""}${debtSort==="payoff"&&quickWin(x)?' <span class="g">· quick win</span>':""}${x.note?" · "+esc(x.note):""}</div>
+        <div class="sub">${x.apr||0}% APR${m>0.01?` <span class="a">· ~${fmt(m)}/mo interest</span>`:""}${quickWin(x)?' <span class="g">· quick win</span>':""}${x.note?" · "+esc(x.note):""}</div>
+        ${need>0?`<div class="sub"><span class="a">Pay ${fmt(need)} to get under ${target}% used</span></div>`:""}
+        ${po?`<div class="sub">${out?`Clear around ${inMonths(out)}`:x.pay>0?"Not clear within 50 years at this pace":"No payment set. Link a monthly bill to plan it"}</div>`:""}
       </div>
       <div style="display:flex;align-items:center;gap:8px">${x.url?`<button class="btn ghost" style="padding:4px 8px;font-size:12px" onclick="openExt('${esc(x.url)}',event)">↗</button>`:""}<div class="amt r">${fmt(x.debt)}</div></div>
     </div>`;
@@ -6230,14 +6655,29 @@ function debtTab(c){
       const g=grp(t);
       return g.length?`<div class="sec">${t==="Card"?"Credit cards":"Loans"} · ${fmt(g.reduce((s,x)=>s+x.debt,0))}</div>${g.map(row).join("")}`:"";
     }).join("");
+  } else if(po){
+    const held=all.filter(x=>x.lock);
+    rows=free.map(row).join("")+(held.length?`<div class="sec">On schedule, leave alone</div>${held.map(row).join("")}`:"");
   } else rows=all.map(row).join("");
+  const why={interest:"Highest rate first. Each extra dollar saves the most there.",score:`Cards over ${target}% used first, starting with the one that needs the least, then highest rate. ${target}% is your Card usage alert in Settings.`,small:"Smallest balance first. Quick to see progress, usually costs more interest."}[R.goal];
+  const others=plan&&plan.months!==null?Object.keys(PAYOFF_GOALS).filter(g=>g!==R.goal&&plans[g]&&plans[g].months!==null).map(g=>{ const d=c2(plans[g].interest-plan.interest); return `${PAYOFF_GOALS[g]}: ${Math.abs(d)<1?"about the same":fmt(Math.abs(d))+(d>0?" more":" less")}`; }).join(" · "):"";
+  const planner=!po?"":`<div class="card">
+      <div class="sec" style="margin-top:0">Payoff plan</div>
+      <div style="display:flex;gap:6px;margin-bottom:8px">${Object.keys(PAYOFF_GOALS).map(g=>`<button class="tab ${R.goal===g?"on":""}" style="flex:1;padding:8px 4px;font-size:12px" onclick="setPayoff('goal','${g}')">${PAYOFF_GOALS[g]}</button>`).join("")}</div>
+      <div class="hint" style="margin-bottom:8px">${why}</div>
+      <label class="fld" style="margin-bottom:8px"><span>Extra you can pay each month</span><input type="number" inputmode="decimal" step="1" min="0" placeholder="0" value="${R.extra||""}" onchange="setPayoff('extra',this.value)"></label>
+      ${lead?`<div style="font-size:13px;margin-bottom:4px">${R.extra>0?`Your extra ${fmt(R.extra)}`:"Any extra"} goes to <b>${esc(lead.name)}</b>. Everything else gets its normal payment.</div>`:`<div style="font-size:13px">Every debt here is on its own schedule, so nothing takes extra.</div>`}
+      ${plan&&plan.months!==null?krow("All clear around",inMonths(plan.months),"g")+krow("Interest until then",fmt(plan.interest),"a"):""}
+      ${others?`<div class="hint" style="margin-top:4px">Interest on the other plans: ${others}.</div>`:""}
+      <div class="hint" style="margin-top:4px">Assumes no new charges, and that a finished debt's payment moves to the next one.</div>
+    </div>`;
   return `
     <div class="card">
       ${krow("Total debt (cards + loans)",fmt(totalDebt),"r")}
       ${krow("Interest cost per month (approx)",fmt(mi),"a")}
       ${krow("Per year if balances stay flat",fmt(mi*12),"a")}
-      ${debtSort==="payoff"?'<div class="hint" style="margin-top:6px">Ranked by what each balance actually costs per month (balance × APR), with anything you could clear in about 3 months pushed to the top. Extra dollars go to #1, minimums on the rest.</div>':""}
     </div>
+    ${planner}
     <div style="display:flex;align-items:center;gap:8px;margin:0 0 10px">
       <span class="hint">Sort by</span>
       <select style="flex:1;max-width:230px" onchange="setDebtSort(this.value)">
@@ -6253,7 +6693,8 @@ function debtTab(c){
 }
 
 function investTab(c){
-  if(!S.invest.length) return `<div class="empty">No investments yet.<br>Tap + to add accounts with balances and goals.</div>`;
+  const add=`<button class="btn ghost" style="width:100%;margin-top:4px" onclick="openEdit('invest',null)">+ Investment account</button>`;
+  if(!S.invest.length) return `<div class="empty">No investments yet.</div>${add}`;
   const rows=S.invest.map(v=>{
     const pct=v.goal?(v.amt/v.goal)*100:0;
     return `<div class="card" style="padding:12px;margin-bottom:8px;cursor:pointer" onclick="openEdit('invest',${v.id})">
@@ -6261,11 +6702,12 @@ function investTab(c){
         <div class="name">${esc(v.name)}${v.link?'<span class="lnk">⟲</span>':""}${v.apy>0?`<span class="b mono" style="font-size:11px;margin-left:6px">${v.apy}% APY</span>`:""}</div>
         <div style="display:flex;align-items:center;gap:8px">${v.url?`<button class="btn ghost" style="padding:4px 8px;font-size:12px" onclick="openExt('${esc(v.url)}',event)">↗</button>`:""}<div class="mono" style="font-size:14px;font-weight:600">${fmt(v.amt)}</div></div>
       </div>
-      ${bar(pct,pct>=100?"var(--blue)":"var(--green)")}
-      <div class="hint mono" style="margin-top:5px">${pct<1?pct.toFixed(2):pct.toFixed(1)}% of ${fmtShort(v.goal)}</div>
+      ${v.goal>0?`${bar(pct,pct>=100?"var(--blue)":"var(--green)")}
+      <div class="hint mono" style="margin-top:5px">${pct<1?pct.toFixed(2):pct.toFixed(1)}% of ${fmtShort(v.goal)}</div>`:""}
+      ${c.twice.includes(v)?'<div class="hint" style="margin-top:4px">Also on Accounts. Counts once in net worth.</div>':""}
     </div>`;
   }).join("");
-  return `<div class="mono d" style="font-size:13px;margin:6px 0 14px">Portfolio total: <span class="g" style="font-weight:700">${fmt(c.iTotal)}</span></div>${rows}`;
+  return `<div class="mono d" style="font-size:13px;margin:6px 0 14px">Portfolio total: <span class="g" style="font-weight:700">${fmt(c.iTotal)}</span></div>${twinHTML()}${rows}${add}`;
 }
 
 function accountsTab(c){
@@ -6301,7 +6743,7 @@ function accountsTab(c){
   if(empty) return `<div class="empty">No accounts yet.<br>Tap + for a cash account, or "+ Credit card".</div>`;
   return `
     <button class="btn ghost" style="width:100%;margin-bottom:12px" onclick="openUpdateBalances()">🔄 &nbsp;Update all balances</button>
-    ${S.cash.length?cashRows:""}
+    ${twinHTML()}${S.cash.length?cashRows:""}
     ${S.credit.length?`<div class="sec" style="margin-top:20px">Credit · ${fmt(c.ccDebt)} owed / ${fmtShort(c.ccLimit)} limit</div>${ccRows}`:""}
     <div class="hint" style="margin-top:16px;cursor:pointer" onclick="openBackup()">💾 Last backup: <span class="${Date.now()-lastBackupAt()>14*86400000?"a":""}">${agoText(lastBackupAt())}</span></div>`;
 }
@@ -6377,13 +6819,13 @@ function boot(){
   try{ persist(); archiveExpiredSchedules(); syncAnnualToMonthly(); checkAlerts(); } finally{ quietSave=false; }
   render();
   showSaveWarn();
-  weeklyAutoBackup();
+  dailyAutoBackup();
   setTimeout(rcPrune,5000);
-  openCarryAsk();
-  openAutopayAsk();
+  startAsks();
   setInterval(checkAlerts,30*60*1000);
+  setInterval(()=>{ try{ monthTick(); }catch(e){} },60*1000);
   // coming back to the app (a new day, or from a notification): ask about autopay bills
-  document.addEventListener("visibilitychange",()=>{ if(!document.hidden) setTimeout(()=>{ try{ checkAlerts(); openAutopayAsk(); }catch(e){} },1500); });
+  document.addEventListener("visibilitychange",()=>{ if(!document.hidden) setTimeout(()=>{ try{ dailyAutoBackup(); if(!monthTick()){ checkAlerts(); openAutopayAsk(); } }catch(e){} },1500); });
 }
 // If the saved data still can't be shown, don't white-screen: offer to save it and recover.
 function bootFailed(err){

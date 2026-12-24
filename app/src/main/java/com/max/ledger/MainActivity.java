@@ -95,7 +95,7 @@ public class MainActivity extends Activity {
 
     /** Automatic backups go to Documents/Ledger (visible in My Files, kept after uninstall). */
     static final String BACKUP_DIR = "Ledger";
-    static final int BACKUPS_KEPT = 8;
+    static final int BACKUPS_KEPT = 14, MONTH_CLOSES_KEPT = 6;
     private static final int SCAN_MAX_EDGE = 2600; // px; plenty for OCR, keeps memory low
     private static final int PDF_MAX_PAGES = 3;
 
@@ -1261,8 +1261,12 @@ public class MainActivity extends Activity {
         }
         // keep the newest few
         List<BackupFile> all = listAutoBackups();
-        for (int i = BACKUPS_KEPT; i < all.size(); i++) {
+        int closes = 0;
+        for (int i = 0; i < all.size(); i++) {
             BackupFile f = all.get(i);
+            // daily backups would push the month closes out within two weeks, so those are kept longer
+            boolean close = f.name.contains("-month-close") && ++closes <= MONTH_CLOSES_KEPT;
+            if (i < BACKUPS_KEPT || close) continue;
             try {
                 if (f.uri != null) getContentResolver().delete(f.uri, null, null);
                 else if (f.file != null) f.file.delete();
@@ -1351,7 +1355,7 @@ public class MainActivity extends Activity {
             });
         }
 
-        /** Writes a backup to Documents/Ledger without asking, keeping the newest 8. */
+        /** Writes a backup to Documents/Ledger without asking, keeping the newest 14 and the last 6 month closes. */
         @JavascriptInterface
         public void autoBackup(final String name, final String text) {
             if (!validBackupName(name) || text == null) return;

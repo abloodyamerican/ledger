@@ -5,7 +5,9 @@ A personal finance tracker for Android. Your data stays on your phone. It's a si
 ## Features
 
 - **Budget:** bills, categories, accounts, a minimum to keep in each account, and a monthly cycle with past months and undo/redo.
-- **Debt payoff:** APR-aware payment recommendations, payoff time and total interest.
+- **Debt payoff:** highest rate first by default, or cards over your usage target first, or smallest first. Add what extra you can pay and see the payoff month and total interest. "Don't pay early" keeps a debt on its own schedule.
+- **Annual bills:** with a date, with no date, or optional with a separate total.
+- **Late bills:** a bill left unpaid when a month closes stays on the list until you say what happened to it.
 - **Paystubs:** enter stubs by hand or scan a photo or PDF (on-device OCR) to fill earnings, taxes and deductions.
 - **Receipts:** scan a receipt into an expense, and Ledger learns each merchant's category.
 - **Overspend carryover:** at month rollover, roll an overspent category into next month or spread it over 2 to 12 months.

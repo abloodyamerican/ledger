@@ -23,6 +23,7 @@ else results.push(["FAIL", "ledger-blank.html", "it's behind ledger.html. Run: n
 
 // 2. tests that need nothing but Node
 run("tools/paystub-test/check.mjs");
+run("tools/money-test/check.mjs");
 run("tools/release-test.mjs");
 
 // 3. page tests, which need the jsdom package somewhere Node can find it
