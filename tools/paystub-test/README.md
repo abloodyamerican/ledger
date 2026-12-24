@@ -28,6 +28,10 @@ node tools/paystub-test/check.mjs --read FILE   # show what the reader makes of 
 - `sheet` with `saved` checks the filled-in paystub sheet instead, including matching to saved lines.
 - `gap` marks something the reader is known to miss. It's reported but doesn't fail the run. Remove it once fixed.
 
+## Teaching (templates)
+
+`node tools/paystub-test/teach.mjs` taps fields on a made-up stub the way a person would, saves the template, restarts the app and scans the next stub. `odd-words` and `side-by-side` are taught; the `-moved` stubs are the same employers after lines, columns and tables moved.
+
 ## Real paystubs
 
 The repo is public, so never put a real one here. To look at one, save its text in `private/` (git ignores that folder) and use `--read`. The app's "Copy recognised text" button keeps the rows but not the exact column positions, so line the columns up by hand first.

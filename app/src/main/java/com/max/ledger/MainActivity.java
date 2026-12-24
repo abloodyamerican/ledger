@@ -104,6 +104,8 @@ public class MainActivity extends Activity {
     private String pendingSaveText;   // backup text waiting for the user to pick a place
     private String cameraPath;        // temp photo for a camera scan
     private volatile boolean scanKeep = false; // receipts keep their photo; paystubs don't
+    /** The last scanned paystub's pages (JPEG), only in memory, so the teaching screen can show them. */
+    private final List<byte[]> scanPages = Collections.synchronizedList(new ArrayList<>());
     private String pendingZipJson;    // receipt records waiting for the user to pick where the zip goes
     private Uri pendingSnapMd;        // Markdown file picked, waiting for the JSON pick
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -756,6 +758,7 @@ public class MainActivity extends Activity {
         TextRecognizer rec = null;
         File pdfCopy = null;
         String photo = null;
+        scanPages.clear();
         try {
             List<Bitmap> pages = new ArrayList<>();
             Uri uri = uris.get(0);
@@ -787,24 +790,25 @@ public class MainActivity extends Activity {
             if (keep) photo = keepReceiptPhoto(pages.get(0));
 
             rec = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
-            JSONArray lines = new JSONArray();
+            JSONArray lines = new JSONArray(), shown = new JSONArray();
             int yOffset = 0, pg = 0;
             for (Bitmap b : pages) {
                 Text text = Tasks.await(rec.process(InputImage.fromBitmap(b, 0)));
+                int turned = 0; // the turn that the text in use was read at
                 // A photo that came out sideways or upside down (the phone guessed the wrong way up):
                 // read it again turned upright, which reads tables more reliably.
                 int turn = uprightTurn(text);
                 if (turn != 0) {
                     try {
                         Text again = Tasks.await(rec.process(InputImage.fromBitmap(b, turn)));
-                        if (textLength(again) >= textLength(text) * 0.8) text = again;
+                        if (textLength(again) >= textLength(text) * 0.8) { text = again; turned = turn; }
                     } catch (Exception ignored) {}
                 } else if (textLength(text) < 40) {
                     // next to nothing read: the text may be sideways and missed, so try both quarter turns
                     for (int q : new int[]{90, 270}) {
                         try {
                             Text again = Tasks.await(rec.process(InputImage.fromBitmap(b, q)));
-                            if (textLength(again) > textLength(text)) text = again;
+                            if (textLength(again) > textLength(text)) { text = again; turned = q; }
                         } catch (Exception ignored) {}
                     }
                 }
@@ -823,16 +827,20 @@ public class MainActivity extends Activity {
                             JSONArray pts = new JSONArray();
                             for (Point q : cp) pts.put(q.x).put(q.y);
                             o.put("pts", pts);
+                            JSONArray f = wordSpans(line, cp);
+                            if (f != null) o.put("f", f);
                         }
                         lines.put(o);
                     }
                 }
+                if (!keep) shown.put(keepScanPage(b, turned));
                 yOffset += Math.max(b.getWidth(), b.getHeight()) + 200; // keep pages apart so rows never merge
                 pg++;
                 b.recycle();
             }
             JSONObject out = new JSONObject().put("lines", lines);
             if (photo != null) out.put("photo", photo);
+            if (!keep) out.put("pages", shown);
             scanReply(out.toString());
         } catch (Throwable e) {
             if (photo != null) deleteReceiptFiles(photo);
@@ -844,6 +852,56 @@ public class MainActivity extends Activity {
             if (pdfCopy != null) pdfCopy.delete();
             if (deleteAfter != null) for (File f : deleteAfter) f.delete(); // the camera's original isn't kept
         }
+    }
+
+    /** Where each word starts and ends along its line, as fractions of the line (start, end, start, end, ...).
+     *  Letters aren't all one width, so guessing this from letter counts puts figures in the wrong column. */
+    private static JSONArray wordSpans(Text.Line line, Point[] lp) {
+        try {
+            double dx = lp[1].x - lp[0].x, dy = lp[1].y - lp[0].y, len2 = dx * dx + dy * dy;
+            if (len2 <= 0) return null;
+            JSONArray f = new JSONArray();
+            for (Text.Element el : line.getElements()) {
+                Point[] p = el.getCornerPoints();
+                if (p == null || p.length < 2) return null;
+                for (int k = 0; k < 2; k++) {
+                    double at = ((p[k].x - lp[0].x) * dx + (p[k].y - lp[0].y) * dy) / len2;
+                    f.put(Math.round(at * 10000) / 10000.0);
+                }
+            }
+            return f.length() == 0 ? null : f;
+        } catch (Exception e) {
+            return null; // the page then estimates it, as before
+        }
+    }
+
+    /** Keeps a scanned paystub page in memory for the teaching screen, turned the way its text was read.
+     *  Returns its size in the same pixels as the text boxes, or an empty object if it couldn't be kept. */
+    private JSONObject keepScanPage(Bitmap b, int turn) {
+        byte[] jpg = new byte[0];
+        JSONObject size = new JSONObject();
+        Bitmap x = null;
+        try {
+            boolean side = turn == 90 || turn == 270;
+            int w = side ? b.getHeight() : b.getWidth(), h = side ? b.getWidth() : b.getHeight();
+            Matrix m = new Matrix();
+            float s = Math.min(1f, 1800f / Math.max(w, h));
+            m.postScale(s, s);
+            if (turn != 0) m.postRotate(turn);
+            x = Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            if (x.compress(Bitmap.CompressFormat.JPEG, 72, bo)) {
+                jpg = bo.toByteArray();
+                size.put("w", w).put("h", h);
+            }
+        } catch (Throwable e) {
+            jpg = new byte[0]; // no photo behind the fields, the words are drawn instead
+            size = new JSONObject();
+        } finally {
+            if (x != null && x != b) x.recycle();
+        }
+        scanPages.add(jpg);
+        return size;
     }
 
     private static int textLength(Text t) {
@@ -1449,6 +1507,17 @@ public class MainActivity extends Activity {
             scanKeep = "receipt".equals(kind);
             runOnUiThread(() -> startScan(source));
         }
+
+        /** A page of the paystub just scanned, as a data: URL ("" if it's gone). Never written to storage. */
+        @JavascriptInterface
+        public String scanPage(final int i) {
+            byte[] b;
+            synchronized (scanPages) { b = i >= 0 && i < scanPages.size() ? scanPages.get(i) : null; }
+            return b == null || b.length == 0 ? "" : "data:image/jpeg;base64," + Base64.encodeToString(b, Base64.NO_WRAP);
+        }
+
+        @JavascriptInterface
+        public void scanPagesDrop() { scanPages.clear(); }
 
         /** A receipt photo as a data: URL ("" if it isn't on this phone). */
         @JavascriptInterface

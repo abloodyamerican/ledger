@@ -1,0 +1,26 @@
+EXAMPLE WIDGET CO                                          Check Date      12/04/2026
+100 Sample Street                                          Period Start    11/15/2026
+Sampletown, ZZ 00000                                       Period End      11/28/2026
+Pat Example
+
+                 GROSS           TAXES            DEDS         NET PAY
+CURRENT       1,696.50          319.30          165.41        1,211.79
+YTD          35,916.50        7,603.06        3,857.67       24,455.77
+
+                    TAXES                                          EARNINGS
+Tax Code             Current          YTD        Pay Type                Hours     Pay Rate      Current          YTD
+Federal Income        135.40     3,241.80        Regular Pay             76.00      20.0000     1,520.00    33,200.00
+Social Security       103.63     2,449.71        Overtime                 1.50      30.0000        45.00     1,395.00
+Medicare               24.24       572.92        Shift Premium           32.00       1.2500        40.00        40.00
+State Income           56.03     1,338.63        Jury Duty                3.33      20.0000        66.50        66.50
+Total                 319.30     7,603.06        WFH Stipend              0.00       0.0000        25.00       575.00
+                                                 Holiday Pay              0.00      20.0000         0.00       640.00
+                                                 Total                  112.83                  1,696.50    35,916.50
+
+                    DEDUCTIONS                                EMPLOYER AMOUNTS
+Deduction                    Current          YTD          Current          YTD
+401k Plan                      84.83     2,004.33            50.90     1,202.60
+Medical Plan                   64.10     1,474.30           180.00     4,140.00
+Dental Plan                    12.50       287.50
+Vision Plan                     3.98        91.54
+Total                         165.41     3,857.67           230.90     5,342.60

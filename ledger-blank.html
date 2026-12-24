@@ -161,6 +161,7 @@ const SEED = {
   recurIgnore: [],
   late: [],
   notTwins: [],
+  stubTpls: [],
 };
 
 // ---------- helpers ----------
@@ -386,6 +387,7 @@ function migrate(d){
   d.annual.forEach(b=>{ b.autopay=!!b.autopay; b.optional=!!b.optional; if(typeof b.date!=="string") b.date=""; });
   d.late=d.late.filter(x=>Number(x.amt)>0);
   if(d.payoff!==undefined&&!isObj(d.payoff)) delete d.payoff;
+  d.stubTpls=d.stubTpls.map(tplOk).filter(Boolean);
   if(!d.health) d.health=[];
   if(!d.transport) d.transport=[];
   if(d.healthYear===undefined) d.healthYear=0;
@@ -2015,10 +2017,12 @@ function saveStub(){
     j.pct=stub.pct; // net-estimate rate for the job card
   }
   addLog({name:j.name+" paystub",action:editId!=null?"edited":"added",delta:stub.net});
-  const from=editing.from;
+  const from=editing.from, used=F.scan&&F.scan.tpl&&tplById(F.scan.tpl.id), fx=stubFixes();
+  if(used){ used.used=(used.used||0)+1; used.last=dayKey(); }
   stDraftClear();
   persist(); closeSheet(); render();
   if(from==="page"){ stubSelJob=j.id; stubSelId=stub.id; openStubsPage(j.id); }
+  if(fx&&from!=="page") stubTeachAsk(fx); else stubScanDrop();
 }
 function stUndeposit(jid,sid){
   const j=S.jobs.find(x=>x.id===jid), st=j&&(j.stubs||[]).find(x=>x.id===sid);
@@ -2417,7 +2421,7 @@ function closeSheet(){ editing=null; F=null; apUI=false; document.getElementById
 function tryCloseSheet(){
   if(editing&&editing.tab==="stub"&&F){
     if(stHasData() && !confirm(editing.stubId!=null?"Discard your changes to this paystub?":"You haven't saved this paystub. Discard it and close?")) return;
-    stDraftClear();
+    stDraftClear(); stubScanDrop();
     const from=editing.from, jid=editing.jobId;
     closeSheet();
     if(from==="page") openStubsPage(jid);
@@ -2962,7 +2966,7 @@ function scanUpright(lines){
       const P=(Array.isArray(l.pts)&&l.pts.length>=8)?l.pts:[l.x0,l.y0,l.x1,l.y0,l.x1,l.y1,l.x0,l.y1];
       const xs=[], ys=[];
       for(let i=0;i<8;i+=2){ xs.push(P[i]*c-P[i+1]*s); ys.push(P[i]*s+P[i+1]*c); }
-      return {t:l.t,pg:k,x0:Math.min(...xs),x1:Math.max(...xs),y0:Math.min(...ys),y1:Math.max(...ys)};
+      return {t:l.t,f:l.f,pts:l.pts,pg:k,x0:Math.min(...xs),x1:Math.max(...xs),y0:Math.min(...ys),y1:Math.max(...ys)};
     });
     const flat=scanFlatten(conv); if(flat!==conv){ conv.length=0; flat.forEach(l=>conv.push(l)); }
     const mnx=Math.min(...conv.map(l=>l.x0)), mny=Math.min(...conv.map(l=>l.y0));
@@ -2981,6 +2985,8 @@ function scanGrid(lines){
   lines=scanUpright(lines);
   const hs=lines.map(l=>Math.max(1,l.y1-l.y0)).sort((a,b)=>a-b);
   const mh=hs[Math.floor(hs.length/2)];
+  const hp={}; lines.forEach(l=>{ const k=+l.pg||0; (hp[k]=hp[k]||[]).push(Math.max(1,l.y1-l.y0)); });
+  Object.keys(hp).forEach(k=>{ hp[k].sort((a,b)=>a-b); hp[k]=hp[k][Math.floor(hp[k].length/2)]; });
   const L=lines.map(l=>({...l,cy:(l.y0+l.y1)/2})).sort((a,b)=>a.cy-b.cy);
   const rows=[];
   L.forEach(l=>{
@@ -2994,12 +3000,20 @@ function scanGrid(lines){
     r.items.forEach((it,i)=>{
       if(i>0){ const gap=it.x0-r.items[i-1].x1; s+=gap>mh*0.5?"  ":" "; }
       const t=String(it.t).trim(); s+=t;
-      const n=Math.max(1,t.length), w=(it.x1-it.x0)/n, re=/\S+/g; let m;
-      while((m=re.exec(t))) toks.push({t:m[0],x0:it.x0+m.index*w,x1:it.x0+(m.index+m[0].length)*w});
+      // where each word starts and ends along the line: the phone's own measurement when it sent one, else by letter count
+      const n=Math.max(1,t.length), W=it.x1-it.x0, re=/\S+/g, at=[]; let m;
+      while((m=re.exec(t))) at.push([m[0],m.index/n,(m.index+m[0].length)/n]);
+      if(Array.isArray(it.f)&&it.f.length===at.length*2&&it.f.every((v,k)=>v>=-0.05&&v<=1.05&&(!k||v>=it.f[k-1]-0.02))) at.forEach((a,k)=>{ a[1]=it.f[2*k]; a[2]=it.f[2*k+1]; });
+      const P=Array.isArray(it.pts)&&it.pts.length>=8?it.pts:null;
+      at.forEach(([w,a,b])=>{ const o={t:w,x0:it.x0+a*W,x1:it.x0+b*W}; if(P) o.q=sgCut(P,a,b); toks.push(o); });
     });
-    return {text:s,toks,cy:r.cy,pg:+r.items[0].pg||0};
+    return {text:s,toks,cy:r.cy,pg:+r.items[0].pg||0,h:hp[+r.items[0].pg||0]};
   });
 }
+// part of a slanted box (corners TL,TR,BR,BL), from a to b along it. The teaching screen draws these on the photo.
+function sgCut(q,a,b){ const m=(i,j,f)=>[q[i]+(q[j]-q[i])*f,q[i+1]+(q[j+1]-q[i+1])*f]; return [...m(0,2,a),...m(0,2,b),...m(6,4,b),...m(6,4,a)]; }
+function sgJoinQ(a,b){ return a.q&&b.q?[a.q[0],a.q[1],b.q[2],b.q[3],b.q[4],b.q[5],a.q[6],a.q[7]]:null; }
+function sgPiece(t,a,b){ const n=Math.max(1,t.t.length), w=(t.x1-t.x0)/n, o={t:t.t.slice(a,b),x0:t.x0+a*w,x1:t.x0+b*w}; if(t.q) o.q=sgCut(t.q,a/n,b/n); return o; }
 function scanRows(lines){ return scanGrid(lines).map(r=>r.text); }
 // split "Regular Pay  17.64  60.00  1,058.40" into name + trailing numbers
 function scanSplit(row){
@@ -3235,20 +3249,19 @@ function scanNameWords(s){ return scanNorm(s).split(" ").filter(w=>w.length>=3&&
 // tidy OCR words: split on "|", unglue "18.18C", and read "785,40" "40,0000" "23:88" ".50.00" as decimals
 function sgClean(toks){
   const out=[];
-  const piece=(t,a,b)=>{ const n=Math.max(1,t.t.length), w=(t.x1-t.x0)/n; return {t:t.t.slice(a,b),x0:t.x0+a*w,x1:t.x0+b*w}; };
   toks.forEach(t=>{
     const re=/[^|\[\]]+/g; let m;
     while((m=re.exec(t.t))){
-      const p=piece(t,m.index,m.index+m[0].length);
+      const p=sgPiece(t,m.index,m.index+m[0].length);
       const g=/^(-?\.?\d[\d,.:]*[.,:]\d\d)([A-Za-z].*)$/.exec(p.t);
-      if(g){ out.push(piece(p,0,g[1].length)); out.push(piece(p,g[1].length,p.t.length)); }
+      if(g){ out.push(sgPiece(p,0,g[1].length)); out.push(sgPiece(p,g[1].length,p.t.length)); }
       else out.push(p);
     }
   });
   // "1234 56": a space read where the decimal point was
   for(let i=0;i+1<out.length;i++){
     const a=out[i], b=out[i+1], cw=(a.x1-a.x0)/Math.max(1,a.t.length);
-    if(/^\d{1,6}$/.test(a.t)&&/^\d\d$/.test(b.t)&&b.x0-a.x1<cw*1.6){ out.splice(i,2,{t:a.t+"."+b.t,x0:a.x0,x1:b.x1}); }
+    if(/^\d{1,6}$/.test(a.t)&&/^\d\d$/.test(b.t)&&b.x0-a.x1<cw*1.6){ const q=sgJoinQ(a,b); out.splice(i,2,{t:a.t+"."+b.t,x0:a.x0,x1:b.x1,...(q?{q}:{})}); }
   }
   const OCRD={A:"4",S:"5",s:"5",O:"0",o:"0",D:"0",l:"1",I:"1",i:"1",B:"8",Z:"2",z:"2",G:"6",g:"9"};
   out.forEach(t=>{
@@ -3266,17 +3279,20 @@ function sgClean(toks){
   if(out.filter(t=>/^\d+\.\d\d$/.test(t.t)).length>=2) out.forEach(t=>{ if(/^[1-9]\d{3,6}$/.test(t.t)) t.t=t.t.slice(0,-2)+"."+t.t.slice(-2); });
   return out.filter(t=>t.t.trim());
 }
-function parseStubGrid(grid){
-  const out={start:"",end:"",payDate:"",earnings:[],deductions:[],taxes:[],pto:[],totals:{},seen:{},multi:false};
-  let titles=[], band=null, summ=null;
-  // The same row in two overlapping photos is one line. Twice in one photo is two lines: week 1 and week 2 with
-  // the same hours. So the 2nd one in this photo is matched with the 2nd one already found, not with the 1st.
-  const found={}, inPhoto={}; let pg=0;
-  const push=(arr,key,o,fill)=>{
+// The same row in two overlapping photos is one line. Twice in one photo is two lines: week 1 and week 2 with
+// the same hours. So the 2nd one in this photo is matched with the 2nd one already found, not with the 1st.
+function scanPusher(){
+  const found={}, inPhoto={};
+  return (pg,arr,key,o,fill)=>{
     const f=found[key]=found[key]||[], n=inPhoto[pg+"|"+key]=(inPhoto[pg+"|"+key]||0)+1, h=f[n-1];
     if(h){ fill.forEach(k=>{ if(h[k]==null&&o[k]!=null) h[k]=o[k]; }); return; }
     o._nth=n; o._same=f; f.push(o); arr.push(o);
   };
+}
+function parseStubGrid(grid){
+  const out={start:"",end:"",payDate:"",earnings:[],deductions:[],taxes:[],pto:[],totals:{},seen:{},multi:false};
+  let titles=[], band=null, summ=null;
+  let pg=0; const put=scanPusher(), push=(arr,key,o,fill)=>put(pg,arr,key,o,fill);
   grid.forEach(row=>{
     pg=row.pg||0;
     const toks=sgClean(row.toks||[]);
@@ -3414,8 +3430,8 @@ function scanFixText(r){
   t=t.replace(/(?<![\d\/])(\d\d)\/(\d\d)[1lI|](20\d\d)(?!\d)/g,(all,m,d,y)=>ok(m,d)?`${m}/${d}/${y}`:all);
   return t;
 }
-function parseStub(rows,grid){
-  rows=rows.map(scanFixText);
+function parseStub(rows,grid){ rows=rows.map(scanFixText); return scanFinish(parseStubRaw(rows,grid),rows); }
+function parseStubRaw(rows,grid){
   const out=parseStubText(rows);
   let p=out;
   if(grid&&grid.length&&grid[0]&&grid[0].toks){
@@ -3427,6 +3443,9 @@ function parseStub(rows,grid){
       p=g;
     }
   }
+  return p;
+}
+function scanFinish(p,rows){
   scanFixPayDate(p,rows);
   scanFixNet(p,rows);
   scanFixRepeats(p);
@@ -3652,6 +3671,411 @@ function rcStoreKind(merchant,rows){
   for(const [k,,re] of RC_KINDS) if(re&&re.test(all)) return k;
   return "";
 }
+// ---- paystub templates: a layout you taught by tapping. A template never holds amounts or fixed spots to read. It
+// holds the words printed next to each field (line names, column headings), so a line that moves is still found.
+// Every x in a template is measured in text heights, so a closer or smaller photo reads the same.
+const TPL_COLS={earnings:["rate","hours","cur","ytd"],deductions:["eeCur","eeYtd","erCur","erYtd"],taxes:["cur","ytd"],pto:["taken","cur","bal"]};
+const TPL_SECS=Object.keys(TPL_COLS), TPL_DATES=["start","end","payDate"], TPL_TOTALS=["gross","tax","ded","net"];
+const TPL_TOTAL_OF={earnings:"gross",taxes:"tax",deductions:"ded"};
+const tplMain=s=>s==="deductions"?"eeCur":s==="pto"?"bal":"cur", tplYtd=s=>s==="deductions"?"eeYtd":"ytd";
+const tplMed=a=>{ const b=a.slice().sort((x,y)=>x-y); return b.length?b[Math.floor(b.length/2)]:0; };
+// the same printed words, allowing for an OCR slip. Lower is closer, -1 is a different label. "OT 1" is never "OT 2".
+function tplSame(a,b){
+  const A=scanNorm(a), B=scanNorm(b); if(!A||!B) return -1;
+  if(A===B) return 0;
+  const da=A.replace(/\D/g,""), db=B.replace(/\D/g,""); if(da&&db&&da!==db) return -1;
+  const x=sgFold(A.replace(/ /g,"")), y=sgFold(B.replace(/ /g,"")); if(x===y) return 0.5;
+  const n=Math.max(x.length,y.length), tol=n<=4?0:n<=9?1:n<=16?2:3;
+  if(Math.abs(x.length-y.length)>tol) return -1;
+  const d=sgLev(x,y); return d<=tol?d:-1;
+}
+// The scan as cells you can tap: numbers and dates, each on a segment (a printed name, then the figures after it).
+function tplCells(grid){
+  const rows=[], hs={};
+  (grid||[]).forEach(g=>{ if(g.toks) (hs[g.pg||0]=hs[g.pg||0]||[]).push(g.h||0); });
+  Object.keys(hs).forEach(k=>{ hs[k]=tplMed(hs[k])||24; });
+  (grid||[]).forEach((g,ri)=>{
+    if(!g.toks) return;
+    const h=hs[g.pg||0], raw=[], cut=(t,a,b)=>sgPiece(t,a,b);
+    g.toks.forEach(t=>{   // "Date:11/20/2026" and "11/08/2026-11/14/2026" are two things each
+      let m=/^([A-Za-z.]+:?)(\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}.*)$/.exec(t.t);
+      if(m){ raw.push(cut(t,0,m[1].length)); t=cut(t,m[1].length,t.t.length); }
+      m=/^(\d{1,2}\/\d{1,2}\/\d{2,4})[-–—](\d{1,2}\/\d{1,2}\/\d{2,4})$/.exec(t.t);
+      if(m){ raw.push(cut(t,0,m[1].length)); raw.push(cut(t,m[1].length+1,t.t.length)); } else raw.push(t);
+    });
+    const dates=[], rest=[];
+    for(let i=0;i<raw.length;){
+      let hit=0;
+      for(let n=1;n<=3&&i+n<=raw.length&&!hit;n++){
+        const s=scanFixText(raw.slice(i,i+n).map(t=>t.t).join(" ")).trim();
+        if(n>1&&!/^[A-Za-z]/.test(s)) break;
+        const d=scanDates(s); if(d.length===1&&d[0].i===0){ const a=raw[i], b=raw[i+n-1]; dates.push({t:s,x0:a.x0,x1:b.x1,q:sgJoinQ(a,b),date:d[0].d}); hit=n; }
+      }
+      if(hit) i+=hit; else rest.push(raw[i++]);
+    }
+    const toks=[...sgClean(rest),...dates].filter(t=>/[A-Za-z0-9]/.test(t.t)).sort((a,b)=>a.x0-b.x0).map(t=>{
+      const v=t.date?null:scanNum(t.t); return {t:t.t,x0:t.x0,x1:t.x1,q:t.q||null,date:t.date||"",val:v,num:v!==null}; });
+    // a small whole number right after a word is part of the name ("Shift 2"), when figures with cents follow
+    toks.forEach((t,i)=>{ const p=toks[i-1];
+      if(t.num&&/^\d{1,2}$/.test(t.t)&&p&&!p.num&&!p.date&&t.x0-p.x1<h*0.85&&toks.slice(i+1).some(x=>x.num&&/[.,]\d/.test(x.t))) t.num=false; });
+    const row={i:rows.length,cy:g.cy,pg:g.pg||0,h,text:g.text,segs:[],cells:[]};
+    let sg=null, last=null;
+    toks.forEach((t,i)=>{
+      const fig=t.num||t.date;
+      if(fig){
+        if(!sg){ sg={lab:"",words:[],x0:t.x0,x1:t.x0,nums:[]}; row.segs.push(sg); }
+        t.id=row.i+":"+i; t.ri=row.i; t.pg=row.pg; t.cy=row.cy; t.h=h; t.ord=sg.nums.length; t.seg=sg; sg.nums.push(t); row.cells.push(t);
+      }else{
+        const nx=toks[i+1], between=sg&&sg.nums.length&&nx&&(nx.num||nx.date)&&/^(ytd|current|cur|hrs|cr|dr|to|thru|through|x|usd)$/i.test(t.t.replace(/[^a-z]/gi,""));
+        if(!between){
+          if(!sg||sg.nums.length||t.x0-last.x1>h*0.85){ sg={words:[],x0:t.x0,x1:t.x1,nums:[],lab:""}; row.segs.push(sg); }
+          sg.words.push(t); sg.x1=t.x1;
+        }
+      }
+      last=t;
+    });
+    row.segs.forEach((s,k)=>{ s.k=k; s.ri=row.i; s.lab=s.words.map(w=>w.t).join(" ").replace(/^[^A-Za-z0-9]+|[\s:;,.*|_-]+$/g,""); s.id=row.i+"/"+k;
+      const p=row.segs[k-1];   // a name split by a wide gap ("Fed    Withholding")
+      if(s.lab&&p&&p.lab&&!p.nums.length&&s.x0-p.x1<h*4) s.long={lab:p.lab+" "+s.lab,x0:p.x0};
+    });
+    rows.push(row);
+  });
+  return rows;
+}
+// how well a segment's name fits a label: {d,x0} or null
+function tplHit(sg,t){
+  const d=tplSame(sg.lab,t); if(d>=0) return {d,x0:sg.x0};
+  if(sg.long){ const e=tplSame(sg.long.lab,t); if(e>=0) return {d:e,x0:sg.long.x0}; }
+  return null;
+}
+// a heading's words inside a row that has no figures under consideration: [{x0,x1,d}]
+function tplFindWords(row,text){
+  const ws=row.segs.flatMap(s=>s.words), n=scanNorm(text).split(" ").length, out=[];
+  for(let i=0;i<ws.length;i++) for(const k of [n,n-1,n+1]){
+    if(k<1||i+k>ws.length) continue;
+    const d=tplSame(ws.slice(i,i+k).map(w=>w.t).join(" "),text);
+    if(d>=0){ out.push({x0:ws[i].x0,x1:ws[i+k-1].x1,d}); break; }
+  }
+  return out;
+}
+const TPL_COMMON=new Set("pay period date start end begin beginning ending check gross net total totals tax taxes deduction deductions earnings hours hrs rate current ytd year to amount description type code federal fed state income social security medicare withholding regular overtime employee employer this deposit distribution balance used taken accrued earned pre post after before and the of number account".split(" "));
+function tplIsTotal(t){ return /^(sub ?)?totals?\b/.test(scanNorm(t)); }
+const tplSegCol=(c,x)=>Math.min(Math.abs(c.x1-x.x1),Math.abs((c.x0+c.x1)/2-x.xc));
+
+// ---- learning: what you tapped → a template.  tags: {cellId:{s,k}}, s is a section or "one" (a date or a total).
+// names: {segId:"your name for that line"}
+function tplLearn(R,tags,names,pre){
+  names=names||{}; pre=pre||{};
+  const cells={}; R.forEach(r=>r.cells.forEach(c=>cells[c.id]=c));
+  const lines={}, ones=[];
+  Object.keys(tags).forEach(id=>{
+    const c=cells[id], g=tags[id]; if(!c||!g) return;
+    if(g.s==="one"){ ones.push({k:g.k,c}); return; }
+    const key=g.s+"|"+c.seg.id, L=lines[key]=lines[key]||{s:g.s,sg:c.seg,ri:c.ri,pg:c.pg,h:c.h,cols:{}};
+    L.cols[g.k]=c;
+  });
+  // lines whose columns line up are one table
+  const tabs=[];
+  Object.values(lines).sort((a,b)=>a.ri-b.ri).forEach(L=>{
+    const fits=T=>T.s===L.s&&T.pg===L.pg&&(()=>{ const both=Object.keys(L.cols).filter(k=>T.ref[k]);
+      return both.length?both.every(k=>Math.min(Math.abs(T.ref[k].x1-L.cols[k].x1),Math.abs(T.ref[k].x0+T.ref[k].x1-L.cols[k].x0-L.cols[k].x1)/2)<L.h*1.3):Math.abs(T.lines[0].sg.x0-L.sg.x0)<L.h*1.5; })();
+    let T=tabs.find(fits); if(!T){ T={s:L.s,pg:L.pg,h:L.h,lines:[],ref:{}}; tabs.push(T); }
+    T.lines.push(L); Object.keys(L.cols).forEach(k=>{ T.ref[k]=T.ref[k]||L.cols[k]; });
+  });
+  const out=tabs.map(T=>{
+    const h=T.h, cols=Object.keys(T.ref).map(k=>{ const cs=T.lines.map(L=>L.cols[k]).filter(Boolean);
+      return {k,x0:Math.min(...cs.map(c=>c.x0)),x1:tplMed(cs.map(c=>c.x1)),xc:tplMed(cs.map(c=>(c.x0+c.x1)/2))}; }).sort((a,b)=>a.x1-b.x1);
+    // the row of column headings above the first line
+    const top=Math.min(...T.lines.map(L=>L.ri)); let best=null;
+    for(let r=top-1;r>=0&&r>=top-25;r--){
+      const row=R[r]; if(row.pg!==T.pg) break;
+      const hd=cols.map(c=>{ const ws=row.segs.flatMap(s=>s.words).filter(w=>w.x1>c.x0-h*0.3&&w.x0<c.x1+h*0.3);
+        return ws.length&&!row.cells.some(n=>n.x1>c.x0&&n.x0<c.x1)?{h:ws.map(w=>w.t).join(" "),x0:ws[0].x0,x1:ws[ws.length-1].x1}:null; });
+      const n=hd.filter(Boolean).length; if(n&&(!best||n>best.n)) best={n,hd};
+      if(best&&best.n===cols.length) break;
+    }
+    if(best&&best.n>=cols.length/2) cols.forEach((c,i)=>{ const d=best.hd[i]; if(d) Object.assign(c,{h:d.h,h0:d.x0,h1:d.x1}); });
+    const u=v=>Math.round(v/h*100)/100;
+    return {T,s:T.s,pg:T.pg,nx:u(tplMed(T.lines.map(L=>L.sg.x0))),
+      cols:cols.map(c=>({k:c.k,x1:u(c.x1),xc:u(c.xc),...(c.h?{h:c.h,h0:u(c.h0),h1:u(c.h1)}:{})})),
+      rows:T.lines.map(L=>({t:L.sg.lab,as:names[L.sg.id]&&names[L.sg.id]!==L.sg.lab?names[L.sg.id]:"",...(pre[L.sg.id]?{pre:pre[L.sg.id]}:{})}))};
+  });
+  // the total under a table belongs to it, so three rows that all say "Total" don't get mixed up
+  const mini=[];
+  ones.forEach(({k,c})=>{
+    const sec=Object.keys(TPL_TOTAL_OF).find(s=>TPL_TOTAL_OF[s]===k);
+    const own=sec&&out.filter(t=>t.s===sec&&t.pg===c.pg&&c.ri>Math.max(...t.T.lines.map(L=>L.ri))).find(t=>{ const m=t.cols.find(x=>x.k===tplMain(sec));
+      return m&&c.seg.lab&&Math.abs(c.seg.x0-t.nx*c.h)<c.h*3&&tplSegCol(c,{x1:m.x1*c.h,xc:m.xc*c.h})<c.h*2; });
+    if(own){ own.tot={k,t:c.seg.lab}; }
+    mini.push({k,d:c.date?1:0,l:c.seg.lab||"",n:c.ord,a:tplAbove(R,c),x:Math.round(c.x1/c.h*100)/100,y:Math.round(c.cy/c.h*100)/100,pg:c.pg});
+  });
+  const seen=new Set(), anchors=[];
+  R.forEach(r=>r.segs.forEach(s=>{ const n=scanNorm(s.lab);
+    if((n.match(/[a-z]/g)||[]).length<4||n.length>40||anchors.length>=90) return;
+    const id=n+"|"+Math.round(s.x0/r.h/3); if(seen.has(id)) return; seen.add(id);
+    anchors.push([s.lab,Math.round(s.x0/r.h*100)/100,Math.round((s.x1-s.x0)/r.h*100)/100,Math.round(r.cy/r.h*100)/100,r.pg]); }));
+  out.forEach(t=>delete t.T);
+  const tpl={tables:tplJoinPages(out),ones:mini,anchors};
+  // read the same photo back: anything picked up that you didn't tap is a line to leave out from now on
+  const back=tplRead(tpl,R);
+  back.lines.forEach(L=>{ if(!L.cells.some(c=>tags[c.id])){ const t=tpl.tables[L.ti]; if(t&&L.sg.lab&&!t.rows.some(r=>r.skip&&tplSame(r.t,L.sg.lab)===0)) t.rows.push({t:L.sg.lab,as:"",skip:1}); } });
+  return tpl;
+}
+// the nearest printed words right above a cell
+function tplAbove(R,c){
+  for(let r=c.ri-1;r>=0&&r>=c.ri-25;r--){
+    if(R[r].pg!==c.pg) break;
+    const ws=R[r].segs.flatMap(s=>s.words).filter(w=>w.x1>c.x0-c.h*0.3&&w.x0<c.x1+c.h*0.3);
+    if(ws.length) return ws.map(w=>w.t).join(" ");
+  }
+  return "";
+}
+// two overlapping photos of one table: keep it once
+function tplJoinPages(tabs){
+  const out=[];
+  tabs.forEach(t=>{
+    const m=out.find(o=>o.s===t.s&&o.pg!==t.pg&&o.cols.some(c=>t.cols.some(d=>d.k===c.k))&&(o.rows.some(r=>t.rows.some(q=>tplSame(r.t,q.t)>=0))||o.cols.filter(c=>c.h).some(c=>t.cols.some(d=>d.k===c.k&&d.h&&tplSame(c.h,d.h)>=0))));
+    if(!m){ out.push(t); return; }
+    const dx=tplMed(m.cols.map(c=>{ const d=t.cols.find(x=>x.k===c.k); return d?c.x1-d.x1:null; }).filter(v=>v!==null)), mv=c=>({...c,x1:c.x1+dx,xc:c.xc+dx,...(c.h?{h0:c.h0+dx,h1:c.h1+dx}:{})});
+    t.cols.forEach(c=>{ const e=m.cols.find(x=>x.k===c.k); if(!e) m.cols.push(mv(c)); else if(!e.h&&c.h) Object.assign(e,mv(c)); });
+    t.rows.forEach(r=>{ if(!m.rows.some(q=>tplSame(q.t,r.t)===0)) m.rows.push(r); });
+    if(!m.tot&&t.tot) m.tot=t.tot;
+  });
+  return out;
+}
+
+// ---- matching: is this photo that layout, and where does it sit?
+function tplPlace(tpl,R){
+  const segs=[]; R.forEach(r=>r.segs.forEach(s=>{ if(s.lab) segs.push({s,r}); }));
+  const hits=(tpl.anchors||[]).map(a=>{ const w=scanNorm(a[0]).split(" ").every(x=>TPL_COMMON.has(x))?0.2:1;
+    return {a,w,on:segs.map(({s,r})=>{ const m=tplHit(s,a[0]); return m?{x0:m.x0,w:s.x1-m.x0,r,d:m.d}:null; }).filter(Boolean)}; });
+  const all=hits.reduce((n,x)=>n+x.w,0)||1, got=hits.filter(x=>x.on.length).reduce((n,x)=>n+x.w,0);
+  const mh=tplMed(R.map(r=>r.h))||24, ratio=hits.filter(x=>x.a[2]>2.5).flatMap(x=>x.on.filter(o=>o.d===0).map(o=>o.w/x.a[2]));
+  const s=ratio.length>=3?tplMed(ratio):mh, pages={};
+  [...new Set(R.map(r=>r.pg))].forEach(pg=>{
+    const v=hits.flatMap(x=>x.on.filter(o=>o.r.pg===pg).map(o=>({d:o.x0-s*x.a[1],w:x.w,o,x})));
+    let best={n:0,d:0};
+    v.forEach(p=>{ const near=v.filter(q=>Math.abs(q.d-p.d)<mh*1.5), n=near.reduce((k,q)=>k+q.w,0); if(n>best.n) best={n,d:tplMed(near.map(q=>q.d))}; });
+    const ys=v.filter(q=>Math.abs(q.d-best.d)<mh*1.5).map(q=>q.o.r.cy-s*q.x.a[3]);
+    pages[pg]={d:best.d,dy:ys.length?tplMed(ys):0,n:best.n};
+  });
+  const inPlace=hits.filter(x=>x.on.some(o=>Math.abs(o.x0-s*x.a[1]-pages[o.r.pg].d)<mh*2.5)).reduce((n,x)=>n+x.w,0);
+  const text=got/all, geo=got?inPlace/got:0;
+  return {s,mh,pages,score:text*(0.7+0.3*geo)};
+}
+const TPL_MATCH=0.5;
+
+// ---- reading a scan with a template
+function tplRead(tpl,R,place){
+  const P=place||tplPlace(tpl,R), {s,mh}=P, used=new Set(), lines=[], tags={}, names={}, pre={}, tots={}; let skipped=0;
+  const segs=[]; R.forEach(r=>r.segs.forEach(g=>{ if(g.lab||g.nums.length) segs.push(g); }));
+  const singles=(tpl.ones||[]).filter(o=>!o.d&&o.l).map(o=>o.l);
+  // where each table sits on each page: every known line name and heading votes for a left edge
+  const jobs=[];
+  (tpl.tables||[]).forEach((T,ti)=>{
+    Object.keys(P.pages).map(Number).forEach(pg=>{
+      const v=[];
+      T.rows.forEach((row,i)=>{ if(row.t) segs.forEach(g=>{ if(R[g.ri].pg!==pg||!g.nums.length) return; const m=tplHit(g,row.t); if(m) v.push({k:"r"+i,x:m.x0-s*T.nx,w:row.skip?0.4:1,sg:g}); }); });
+      if(!v.length&&!T.rows.some(r=>!r.t)) return;
+      T.cols.forEach((c,i)=>{ if(c.h) R.forEach(r=>{ if(r.pg===pg&&!r.cells.length) tplFindWords(r,c.h).forEach(f=>v.push({k:"c"+i,x:f.x1-s*c.h1,w:0.5})); }); });
+      jobs.push({T,ti,pg,v});
+    });
+  });
+  const best=j=>{
+    let b=null; const D=P.pages[j.pg].d, live=j.v.filter(q=>!q.sg||!used.has(q.sg.id));
+    live.forEach(p=>{
+      const near=live.filter(q=>Math.abs(q.x-p.x)<mh*1.5), ks={}; near.forEach(q=>{ ks[q.k]=Math.max(ks[q.k]||0,q.w); });
+      const rows=Object.keys(ks).filter(k=>k[0]==="r").length, n=Object.values(ks).reduce((a,x)=>a+x,0)-Math.min(1.2,Math.abs(p.x-D)/(mh*12));
+      if(rows&&(!b||n>b.n)) b={n,rows,heads:Object.keys(ks).length-rows,d:tplMed(near.filter(q=>q.sg).map(q=>q.x))};
+    });
+    return b&&(b.rows>=2||b.heads||Math.abs(b.d-D)<mh*3)?b:null;
+  };
+  // every line that some table knows, so a new line goes to the table of its nearest known neighbor. That's what keeps
+  // taxes and deductions apart when a stub lists them in one table.
+  const own=[]; segs.forEach(g=>{ if(g.nums.length) (tpl.tables||[]).forEach((T,ti)=>T.rows.forEach(r=>{ const m=r.t&&!r.skip?tplHit(g,r.t):null; if(m) own.push({ti,ri:g.ri,pg:R[g.ri].pg,x:m.x0-s*T.nx,g}); })); });
+  const mine=(g,ti,d)=>{ let b=null; own.forEach(o=>{ if(o.pg!==R[g.ri].pg||Math.abs(o.x-d)>mh*3||Math.abs(o.g.x0-g.x0)>mh*3) return; const q=Math.abs(o.ri-g.ri)-(o.ri<g.ri?0.1:0); if(!b||q<b.q||(q===b.q&&o.ti===ti)) b={q,ti:o.ti}; }); return !b||b.ti===ti; };
+  const left=jobs.slice();
+  while(left.length){
+    let pick=null; left.forEach(j=>{ const b=best(j); if(b&&(!pick||b.n>pick.b.n)) pick={j,b}; });
+    if(!pick) break;
+    left.splice(left.indexOf(pick.j),1);
+    readTable(pick.j,pick.b);
+  }
+  function readTable({T,ti,pg},{d}){
+    const X=d+s*T.nx, row0=g=>{ // which taught line is this?
+      let b=null; T.rows.forEach(r=>{ const m=r.t?tplHit(g,r.t):null; if(m&&Math.abs(m.x0-X)<mh*3&&(!b||m.d<b.d)) b={r,d:m.d}; }); return b?b.r:null; };
+    const strong=segs.filter(g=>R[g.ri].pg===pg&&g.nums.length&&!used.has(g.id)&&row0(g)).map(g=>g.ri);
+    if(!strong.length) return;
+    // the headings row: nearest one above the first known line with the most headings on it
+    const first=Math.min(...strong), last=Math.max(...strong); let hr=null;
+    for(let r=first-1;r>=0&&r>=first-25;r--){
+      if(R[r].pg!==pg) break;
+      if(R[r].cells.some(c=>c.x0>X)&&hr) break;
+      const got={}, taken=[];
+      T.cols.flatMap(c=>c.h?tplFindWords(R[r],c.h).filter(f=>f.x0>X-mh).map(f=>({c,f,q:Math.abs(f.x1-d-s*c.h1)/mh+f.d*8})):[]).sort((a,b)=>a.q-b.q)
+        .forEach(({c,f})=>{ if(!got[c.k]&&!taken.some(t=>t.x0<f.x1&&f.x0<t.x1)){ got[c.k]=f; taken.push(f); } });
+      const n=Object.keys(got).length; if(n&&(!hr||n>hr.n)) hr={r,n,got};
+    }
+    if(hr&&hr.n*2<T.cols.filter(c=>c.h).length) hr=null;
+    // a column sits where its heading is now, not where it was
+    const off=hr?tplMed(T.cols.filter(c=>hr.got[c.k]).map(c=>hr.got[c.k].x1-s*c.h1)):d;
+    const cols=T.cols.map(c=>{ const o=hr&&hr.got[c.k]?hr.got[c.k].x1-s*c.h1:off; return {k:c.k,x1:o+s*c.x1,xc:o+s*c.xc}; }).sort((a,b)=>a.x1-b.x1);
+    let gap=1e9; cols.forEach((c,i)=>{ if(i) gap=Math.min(gap,c.x1-cols[i-1].x1); });
+    const tol=Math.max(mh*1.2,Math.min(mh*5,gap*0.5));
+    const deal=nums=>{ const pairs=[], out={}, tk=new Set();
+      nums.forEach(c=>{ if(c.num) cols.forEach(x=>{ const q=tplSegCol(c,x); if(q<=tol) pairs.push({c,k:x.k,q}); }); });
+      pairs.sort((a,b)=>a.q-b.q).forEach(p=>{ if(out[p.k]||tk.has(p.c.id)) return; out[p.k]=p.c; tk.add(p.c.id); }); return out; };
+    // figures of a name that isn't printed beside them directly belong to the segment that starts at the name column
+    const segAt=r=>R[r].segs.find(g=>!used.has(g.id)&&Math.abs((g.lab?g.x0:X)-X)<mh*3&&(g.lab||T.rows.some(q=>!q.t)));
+    const take=(g,r)=>{
+      const v=deal(g.nums); if(!Object.keys(v).length) return false;
+      used.add(g.id);
+      if(r&&r.skip){ skipped++; return true; }
+      const name=(r&&(r.as||r.t))||g.lab;
+      lines.push({ti,s:T.s,sg:g,ri:g.ri,pg,name,pre:r&&r.pre||"",cells:Object.values(v),v,known:!!r});
+      Object.keys(v).forEach(k=>{ tags[v[k].id]={s:T.s,k}; }); names[g.id]=name; if(r&&r.pre) pre[g.id]=r.pre;
+      return true;
+    };
+    const stop=g=>tplIsTotal(g.lab)||(T.tot&&tplSame(g.lab,T.tot.t)>=0)||singles.some(l=>tplSame(g.lab,l)>=0)||/^(gross|net) (pay|check|earnings|wages)/.test(scanNorm(g.lab));
+    let ended=null, prev=R[first].cy, sum=0, count=0;
+    const add=v=>{ const c=v[tplMain(T.s)]; if(c){ sum+=scanCents(Math.abs(c.val)); count++; } };
+    const pitch=tplMed(R.slice(1).filter((r,i)=>r.pg===pg&&R[i].pg===pg).map((r,i)=>r.cy-R[r.i-1].cy))||mh*1.6;
+    for(let r=hr?hr.r+1:first;r<R.length;r++){
+      if(R[r].pg!==pg) break;
+      const known=R[r].segs.find(g=>g.nums.length&&!used.has(g.id)&&row0(g));
+      if(known){ if(!row0(known).skip) add(deal(known.nums)); take(known,row0(known)); prev=R[r].cy; ended=null; continue; }
+      if(ended!==null) { if(r>last) break; continue; }
+      if(r>last&&R[r].cy-prev>pitch*3.2) { ended=r; continue; }
+      const g=segAt(r); if(!g) continue;
+      if(g.nums.length&&stop(g)){
+        if(!tots[ti+"|"+pg]&&T.tot&&r>first){ const v=deal(g.nums), c=v[tplMain(T.s)]; if(c&&(tplIsTotal(g.lab)||tplSame(g.lab,T.tot.t)>=0)){ tots[ti+"|"+pg]={k:T.tot.k,c,y:v[tplYtd(T.s)]}; used.add(g.id); } }
+        ended=r; continue;
+      }
+      if(!g.nums.length){ if(r>first) ended=r; continue; }   // the next table's title or headings
+      const v=deal(g.nums), main=v[tplMain(T.s)]||v[tplYtd(T.s)]||v.erCur;
+      if(g.lab&&!mine(g,ti,d)) continue;
+      const m=v[tplMain(T.s)]; if(m&&count>1&&scanCents(Math.abs(m.val))===sum){ ended=r; continue; }   // it adds up the lines above: a total, whatever it's called
+      add(v);
+      if(main&&/[.,]\d/.test(main.t)&&(g.lab||T.rows.some(q=>!q.t))){ if(take(g,g.lab?null:T.rows.find(q=>!q.t))) prev=R[r].cy; }
+    }
+  }
+  lines.sort((a,b)=>a.ri-b.ri);
+  // dates and totals: scored on the words to the left, the words above and roughly where they were
+  const ones={};
+  Object.values(tots).forEach(t=>{ if(!ones[t.k]){ ones[t.k]=t; tags[t.c.id]={s:"one",k:t.k}; } });
+  const cells=R.flatMap(r=>r.cells);
+  (tpl.ones||[]).forEach(o=>{
+    if(ones[o.k]) return;
+    let b=null;
+    cells.forEach(c=>{
+      if(!!c.date!==!!o.d||tags[c.id]) return;
+      const l=o.l&&c.seg.lab&&(tplSame(c.seg.lab,o.l)>=0||(c.seg.long&&tplSame(c.seg.long.lab,o.l)>=0)), ab=o.a?tplAbove(R,c):"", a=o.a&&ab&&tplSame(ab,o.a)>=0;
+      const pl=P.pages[c.pg], far=Math.abs(c.x1-(pl.d+s*o.x))/mh+Math.abs(c.cy-(pl.dy+s*o.y))/mh/2, pos=c.pg===o.pg&&far<4;
+      const n=(l?3+(c.ord===o.n?1:-1.5):0)+(a?3:0)+(pos?1:0)-Math.min(0.9,far/100);
+      if(!(l||(a&&(pos||!o.l))||(!o.l&&!o.a&&pos))) return;
+      if(!b||n>b.n) b={n,c};
+    });
+    if(b&&b.n>=0.3){ ones[o.k]={k:o.k,c:b.c}; tags[b.c.id]={s:"one",k:o.k}; }
+  });
+  return {lines,ones,tags,names,pre,skipped,place:P,taught:[...new Set((tpl.tables||[]).map(t=>t.s))]};
+}
+// tags → the same shape parseStub gives, so the checks and the paystub sheet work the same either way
+function tplStub(R,tags,names,pre){
+  const out={start:"",end:"",payDate:"",earnings:[],deductions:[],taxes:[],pto:[],totals:{},seen:{}}, put=scanPusher(), L={}, A=c=>c?Math.abs(c.val):null;
+  names=names||{}; pre=pre||{};
+  R.forEach(r=>r.cells.forEach(c=>{ const g=tags[c.id]; if(!g) return;
+    if(g.s==="one"){ if(c.date) out[g.k]=out[g.k]||c.date; else if(!out.totals[g.k]) out.totals[g.k]=[c.val,...tplNextYtd(R,c)]; return; }
+    const k=g.s+"|"+c.seg.id; (L[k]=L[k]||{s:g.s,sg:c.seg,pg:c.pg,v:{}}).v[g.k]=c; }));
+  Object.values(L).forEach(({s,sg,pg,v})=>{
+    const name=names[sg.id]||sg.lab, l=sg.id; out.seen[s]=true;
+    if(!name) return;
+    if(s==="earnings") put(pg,out.earnings,"e|"+name+"|"+A(v.cur)+"|"+A(v.hours),{name,hours:A(v.hours)||0,rate:A(v.rate)||0,cur:A(v.cur)||0,ytd:A(v.ytd),pair:null,_l:l},["ytd"]);
+    else if(s==="taxes") put(pg,out.taxes,"t|"+name+"|"+A(v.cur),{name,cur:A(v.cur)||0,ytd:A(v.ytd),_l:l},["ytd"]);
+    else if(s==="deductions") put(pg,out.deductions,"d|"+name+"|"+A(v.eeCur)+"|"+A(v.erCur),{name,pretax:pre[sg.id]||"",eeCur:A(v.eeCur)||0,eeYtd:A(v.eeYtd),erCur:A(v.erCur),erYtd:A(v.erYtd),_l:l},["eeYtd","erYtd"]);
+    else put(pg,out.pto,"p|"+name+"|"+A(v.bal)+"|"+A(v.taken),{plan:name,taken:A(v.taken)||0,cur:A(v.cur)||0,bal:A(v.bal)||0,_l:l},[]);
+  });
+  return out;
+}
+// how many printed totals the lines add up to. Used to choose between a template and the automatic reading.
+function tplFit(p){
+  let n=SCAN_SECTIONS.filter(([k,f,,tk])=>p.totals[tk]&&p[k].length&&scanSumCents(p[k],f)===scanCents(p.totals[tk][0])).length;
+  const t=p.totals; if(t.net){ const v=scanSumCents(p.earnings,"cur")-scanSumCents(p.taxes,"cur")-scanSumCents(p.deductions,"eeCur"); if(v===scanCents(t.net[0])) n++; }
+  return n;
+}
+// what the automatic reading made of each number, so teaching starts from its guess and you only fix what's off
+function tplGuess(p,R){
+  const tags={}, names={}, pre={}, taken=new Set(), used=new Set(), A=Math.abs;
+  const segs=R.flatMap(r=>r.segs.filter(s=>s.nums.length&&s.lab)), at={};
+  const give=(c,s,k)=>{ tags[c.id]={s,k}; taken.add(c.id); if(s!=="one"){ const q=at[s+k]=at[s+k]||[]; q.push(c); } };
+  const VAL={earnings:["rate","hours","cur","ytd"],deductions:["eeCur","eeYtd","erCur","erYtd"],taxes:["cur","ytd"],pto:["taken","bal","cur"]}, mine=[];
+  TPL_SECS.forEach(s=>(p[s]||[]).forEach(it=>{
+    const nm=it.name||it.plan, val=[...VAL[s]].filter(k=>it[k]);
+    let b=null;
+    segs.forEach(g=>{ if(used.has(g.id)) return; const m=tplHit(g,nm); if(!m) return;
+      const n=val.filter(k=>g.nums.some(c=>c.num&&A(c.val)===A(it[k]))).length*2-m.d*0.5; if((n>0||!val.length)&&(!b||n>b.n)) b={n,g}; });
+    if(!b) return;
+    used.add(b.g.id); mine.push([s,b.g,it]); names[b.g.id]=nm; if(it.pretax) pre[b.g.id]=it.pretax;
+    // main amounts first, left to right, so equal figures (this check = year to date) land the right way round
+    [tplMain(s),...VAL[s]].filter((k,i,a)=>a.indexOf(k)===i&&it[k]).forEach(k=>{ const c=b.g.nums.find(c=>c.num&&!taken.has(c.id)&&A(c.val)===A(it[k])); if(c) give(c,s,k); });
+  }));
+  // the rest of those lines (zeros, a digit that was corrected) go by column
+  const near=(c,s,ks)=>{ let b=null; ks.forEach(k=>{ const q=at[s+k]; if(!q||!q.length) return; const pg=q.filter(x=>x.pg===c.pg); if(!pg.length) return;
+    const d=tplSegCol(c,{x1:tplMed(pg.map(x=>x.x1)),xc:tplMed(pg.map(x=>(x.x0+x.x1)/2))}); if(d<c.h*1.5&&(!b||d<b.d)) b={k,d}; }); return b&&b.k; };
+  mine.forEach(([s,g])=>g.nums.forEach(c=>{ if(taken.has(c.id)||!c.num) return;
+    const free=TPL_COLS[s].filter(k=>!g.nums.some(x=>tags[x.id]&&tags[x.id].k===k)), k=near(c,s,free); if(k) give(c,s,k); }));
+  const cells=R.flatMap(r=>r.cells), WANT={start:/start|begin|from/i,end:/end|thr/i,payDate:/pay ?date|check ?date|paid|payment/i};
+  TPL_DATES.forEach(k=>{ if(!p[k]) return; const c=cells.filter(c=>c.date===p[k]&&!taken.has(c.id)); const h=c.find(x=>WANT[k].test(x.seg.lab))||c.find(x=>x.seg.lab)||c[0]; if(h) give(h,"one",k); });
+  TPL_TOTALS.forEach(k=>{ const t=p.totals[k]; if(!t) return;
+    const sec=Object.keys(TPL_TOTAL_OF).find(s=>TPL_TOTAL_OF[s]===k), col=sec&&at[sec+tplMain(sec)], c=cells.filter(c=>c.num&&!taken.has(c.id)&&c.val===t[0]&&/[.,]\d/.test(c.t)&&!used.has(c.seg.id));
+    const score=c=>(col&&tplSegCol(c,{x1:tplMed(col.map(x=>x.x1)),xc:tplMed(col.map(x=>(x.x0+x.x1)/2))})<c.h*1.5&&tplAbove(R,c)&&c.ri>Math.max(...col.map(x=>x.ri))?3:0)
+      +(k==="net"?(/^(total )?net (pay|check)/i.test(c.seg.lab)?3:/net/i.test(tplAbove(R,c))?2:/deposit|check amount/i.test(c.seg.lab)?1:0):tplIsTotal(c.seg.lab)?1:0);
+    c.sort((a,b)=>score(b)-score(a)); if(c[0]) give(c[0],"one",k); });
+  return {tags,names,pre};
+}
+// Teaching a layout again keeps what this photo didn't show: a line that wasn't on this check, a field cut off.
+// A line that is on this photo and that you left untapped is gone on purpose.
+function tplMerge(old,now,R,place){
+  const segs=R.flatMap(r=>r.segs), here=t=>segs.some(g=>tplHit(g,t)), mh=place.mh, s=place.s, p0=place.pages[0]||{d:0,dy:0}, mv=x=>Math.round((p0.d+s*x)/mh*100)/100;
+  (old.tables||[]).forEach(o=>{
+    const keep=o.rows.filter(r=>r.t&&!here(r.t));
+    const t=now.tables.find(t=>t.s===o.s&&(t.rows.some(a=>o.rows.some(b=>tplSame(a.t,b.t)>=0))||t.cols.some(a=>a.h&&o.cols.some(b=>b.k===a.k&&b.h&&tplSame(a.h,b.h)>=0))));
+    if(t) keep.forEach(r=>{ if(!t.rows.some(q=>tplSame(q.t,r.t)===0)) t.rows.push(r); });
+    else if(keep.length&&keep.length===o.rows.filter(r=>r.t).length) now.tables.push({...o,rows:keep,nx:mv(o.nx),cols:o.cols.map(c=>({...c,x1:mv(c.x1),xc:mv(c.xc),...(c.h?{h0:mv(c.h0),h1:mv(c.h1)}:{})}))});
+  });
+  (old.ones||[]).forEach(o=>{ if(!now.ones.some(x=>x.k===o.k)&&o.l&&!here(o.l)) now.ones.push({...o,x:mv(o.x),y:Math.round((p0.dy+s*o.y)/mh*100)/100}); });
+  return now;
+}
+// a template from a backup or an older version: drop anything that can't be used
+function tplOk(t){
+  if(!t||typeof t!=="object"||!Array.isArray(t.tables)||!Array.isArray(t.anchors)) return null;
+  const num=x=>typeof x==="number"&&isFinite(x);
+  t.tables=t.tables.filter(x=>x&&TPL_COLS[x.s]&&num(x.nx)&&Array.isArray(x.cols)&&Array.isArray(x.rows)).map(x=>({...x,
+    cols:x.cols.filter(c=>c&&TPL_COLS[x.s].includes(c.k)&&num(c.x1)&&num(c.xc)&&(!c.h||num(c.h1))),rows:x.rows.filter(r=>r&&typeof r.t==="string")})).filter(x=>x.cols.length);
+  t.ones=(Array.isArray(t.ones)?t.ones:[]).filter(o=>o&&[...TPL_DATES,...TPL_TOTALS].includes(o.k)&&num(o.x)&&num(o.y));
+  t.anchors=t.anchors.filter(a=>Array.isArray(a)&&typeof a[0]==="string"&&a.slice(1,4).every(num));
+  t.name=String(t.name||"Paystub"); if(t.id==null) t.id=Date.now()+Math.random();
+  return t;
+}
+// Reads a scan every way there is and picks one. want: a template's id, "auto", or nothing to choose by itself.
+function stubRead(rows,grid,tpls,jid,want){
+  const auto=parseStub(rows,grid), R=tplCells(grid), res={p:auto,R,tpl:null,read:null,score:0,why:""};
+  if(want==="auto"||!R.length) return res;
+  const tried=(tpls||[]).filter(t=>want==null||t.id===want).map(t=>{ const place=tplPlace(t,R); return {t,place,score:place.score+(t.jid===jid?0.03:0)}; }).sort((a,b)=>b.score-a.score);
+  const b=tried[0]; if(!b) return res;
+  res.score=b.score; if(want==null&&b.score<TPL_MATCH) return res;
+  const read=tplRead(b.t,R,b.place); if(!read.lines.length) return res;
+  const p=tplStub(R,read.tags,read.names,read.pre), base=parseStubRaw(rows.map(scanFixText),grid);
+  TPL_DATES.forEach(k=>{ p[k]=p[k]||base[k]; });
+  TPL_SECS.forEach(k=>{ if(!read.taught.includes(k)){ p[k]=base[k]; p.seen[k]=base.seen[k]; } else p.seen[k]=true; });
+  p.totals={...base.totals,...p.totals};
+  p.full=base.full||(read.taught.includes("earnings")&&read.taught.includes("taxes"));
+  scanFinish(p,rows.map(scanFixText));
+  // lines you chose to leave out make the totals differ on purpose, so then the template always stands
+  if(want==null&&!read.skipped&&tplFit(auto)>tplFit(p)){ res.why="auto"; res.near=b.t; return res; }
+  return {...res,p,tpl:b.t,read};
+}
+// the year-to-date figure printed after a total, if that's what comes next
+function tplNextYtd(R,c){ const n=c.seg.nums[c.ord+1]; return n&&n.num&&/\bytd\b|year/i.test(tplAbove(R,n))?[n.val]:[]; }
 //SCAN-PARSERS-END
 
 let scanCtx=null;
@@ -3674,17 +4098,18 @@ function openScanMenu(){
     {label:"📄 &nbsp;Paystub",act:"scanPickJob()"},
     {label:"🧾 &nbsp;Receipt",act:"scanChooser('receipt',null,false)"},
     {label:"🛍️ &nbsp;Saved receipts",act:"openReceipts()"},
+    {label:"🎯 &nbsp;Paystub templates",act:"openTpls()"},
   ]);
 }
-function scanPickJob(){
+function scanPickJob(teach){
   const jobs=S.jobs.filter(j=>!j.archived);
   if(!jobs.length){ closeSheet(); alert("Add a job first."); return; }
-  if(jobs.length===1) return scanChooser("paystub",jobs[0].id,false);
-  subMenu("Which job?",jobs.map(j=>({label:esc(j.name)+(j.title?" — "+esc(j.title):""),act:`scanChooser('paystub',${j.id},false)`})));
+  if(jobs.length===1) return scanChooser("paystub",jobs[0].id,false,null,teach);
+  subMenu("Which job?",jobs.map(j=>({label:esc(j.name)+(j.title?" — "+esc(j.title):""),act:`scanChooser('paystub',${j.id},false,null,${!!teach})`})));
 }
 function scanFromStub(){ scanChooser("paystub",editing.jobId,true); }
-function scanChooser(kind,jid,inSheet,fromExp){
-  scanCtx={kind,jid,inSheet,fromExp:fromExp||null};
+function scanChooser(kind,jid,inSheet,fromExp,teach){
+  scanCtx={kind,jid,inSheet,fromExp:fromExp||null,teach:!!teach};
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center">
       <div class="menu" style="padding:14px">
@@ -3721,27 +4146,39 @@ window.ledgerScanResult=function(res){
   if(res.error){ alert("Couldn't read that: "+res.error); scanBack(); return; }
   const grid=scanGrid(res.lines), rows=grid.map(r=>r.text);
   if(!rows.length){ alert("No text found. Try again with better light, flat and filling the frame."); scanBack(); return; }
-  if(scanCtx.kind==="paystub") scanApplyStub(rows,grid); else scanReceiptReview(rows,scanCtx.photo||"");
+  if(scanCtx.kind==="paystub"){ stubScan={pages:Array.isArray(res.pages)?res.pages:[]}; scanApplyStub(rows,grid); } else scanReceiptReview(rows,scanCtx.photo||"");
 };
 
 // ---- paystub: fill the stub sheet, then the user reviews/edits it as normal ----
 function scanApplyStub(rows,grid){
-  const p=parseStub(rows,grid);
+  const jid=scanCtx.jid, r=stubRead(rows,grid,S.stubTpls,jid), p=r.p;
+  const inSheet=scanCtx.inSheet&&editing&&editing.tab==="stub"&&F;
+  stubScan={...(stubScan||{pages:[]}),rows,grid,jid,R:r.R,auto:r.tpl?parseStub(rows,grid):p,read:null,before:"",after:""};
   const found=p.earnings.length+p.deductions.length+p.taxes.length;
+  const canTeach=stubScan.R.some(x=>x.cells.length);
+  if(scanCtx.teach&&canTeach){ stubScan.read=r.tpl?{tpl:r.tpl,...r.read}:null; scanCtx=null; if(!inSheet) openStub(jid); trnOpen(); return; }
   if(!found){
     const raw=rows.map(esc).join("\n");
     document.getElementById("sheetHost").innerHTML=`
       <div class="overlay center" onclick="if(event.target===this)scanBack()"><div class="sheet centered">
         <h3>Couldn't find paystub rows</h3>
-        <div class="hint">The text was read but no earnings / deductions / taxes lines were recognised. Retake with the whole stub in frame, or enter it by hand.</div>
+        <div class="hint">The text was read but no earnings / deductions / taxes lines were recognised. Retake with the whole stub in frame${canTeach?", or show Ledger where the numbers are":""}, or enter it by hand.</div>
+        ${canTeach?`<button class="btn" style="width:100%;margin-top:10px" onclick="scanCtx=null;trnOpen()">🎯 Teach this paystub</button>`:""}
         <details style="margin-top:8px"><summary class="hint">Show what was read</summary><pre style="white-space:pre-wrap;font-size:11px;color:var(--dim)">${raw}</pre></details>
         <div style="display:flex;justify-content:flex-end;margin-top:12px"><button class="btn" style="width:auto" onclick="scanBack()">OK</button></div>
       </div></div>`;
     return;
   }
-  const jid=scanCtx.jid, inSheet=scanCtx.inSheet;
-  if(!(inSheet&&editing&&editing.tab==="stub"&&F)) openStub(jid);
-  const j=S.jobs.find(x=>x.id===jid);
+  if(!inSheet) openStub(jid);
+  scanCtx=null;
+  scanFillStub(r);
+}
+// puts a reading (automatic, or from a template) on the paystub sheet
+function scanFillStub(r){
+  const p=r.p, jid=stubScan.jid, rows=stubScan.rows;
+  if(!stubScan.before) stubScan.before=JSON.stringify(stubPlain(F));
+  stubScan.read=r.tpl?{tpl:r.tpl,...r.read}:null;
+  const j=S.jobs.find(x=>x.id===jid), src=[];   // src: which line of the photo each sheet line came from
   const used=new Set(), unmatched=[], um=[];
   // match scanned names to the saved lines: exact, then prefix, then close spelling ("Vol Accldet"),
   // each pass over every scanned line first, so a near-miss never takes a line another one matches exactly
@@ -3794,7 +4231,7 @@ function scanApplyStub(rows,grid){
   }
   merged.forEach(h=>delete h._ys);
   p.earnings=merged;
-  const added=[];
+  const added=[], from=(s,row,it,v)=>src.push({s,row,l:it._l||"",name:row.name||row.plan||"",pre:row.pretax||"",v});
   const take=(arr,key,name,it)=>pre.get(it)||null;
   if(p.start) F.start=p.start; if(p.end) F.end=p.end; if(p.payDate){ F.payDate=p.payDate; stSeedPrior(); }
   plan(F.earnings,"name",p.earnings,e=>e.name,"earnings");
@@ -3812,6 +4249,7 @@ function scanApplyStub(rows,grid){
       }
       row.hours=hours||0; row.rate=rate||0; row.cur=e.cur; row._curMan=true;
       if(e.ytd!=null){ row.ytd=e.ytd; row._ytdMan=true; } else { row.ytd=r2((row._pYtd||0)+row.cur); row._ytdMan=false; }
+      from("earnings",row,e,{hours:row.hours,rate:row.rate,cur:row.cur,...(e.ytd!=null?{ytd:e.ytd}:{})});
     });
     F.earnings.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(earning)"); um.push({k:"earnings",name:x.name}); x.hours=0; x.cur=0; x._curMan=true; x.ytd=r2(x._pYtd||0); } });
   }
@@ -3824,6 +4262,7 @@ function scanApplyStub(rows,grid){
       if(d.eeYtd!=null){ row.eeYtd=d.eeYtd; row._eeyMan=true; } else { row.eeYtd=r2((row._pYtdEE||0)+row.eeCur); row._eeyMan=false; }
       if(d.erCur!=null){ row.erCur=d.erCur; row._erMan=true; }
       if(d.erYtd!=null) row.erYtd=d.erYtd;
+      from("deductions",row,d,{eeCur:row.eeCur,...(d.eeYtd!=null?{eeYtd:d.eeYtd}:{}),...(d.erCur!=null?{erCur:d.erCur}:{}),...(d.erYtd!=null?{erYtd:d.erYtd}:{})});
     });
     F.deductions.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(deduction)"); um.push({k:"deductions",name:x.name}); if(p.full){ x.eeCur=0; x._eeMan=true; x.erCur=0; x._erMan=true; x.eeYtd=r2(x._pYtdEE||0); x._eeyMan=false; } } });
   }
@@ -3833,6 +4272,7 @@ function scanApplyStub(rows,grid){
       if(!row){ row={...ST_BLANK.taxes,name:t.name}; F.taxes.push(row); used.add(row); added.push({k:"taxes",name:t.name}); }
       row.cur=t.cur; row._man=true;
       if(t.ytd!=null){ row.ytd=t.ytd; row._ytdMan=true; } else { row.ytd=r2((row._pYtd||0)+row.cur); row._ytdMan=false; }
+      from("taxes",row,t,{cur:row.cur,...(t.ytd!=null?{ytd:t.ytd}:{})});
     });
     F.taxes.forEach(x=>{ if(!used.has(x)){ unmatched.push(x.name||"(tax)"); um.push({k:"taxes",name:x.name}); if(p.full){ x.cur=0; x._man=true; x.ytd=r2(x._pYtd||0); x._ytdMan=false; } } });
   }
@@ -3840,6 +4280,7 @@ function scanApplyStub(rows,grid){
     let row=take(F.pto,"plan",t.plan,t);
     if(!row){ row={...ST_BLANK.pto,plan:t.plan}; F.pto.push(row); used.add(row); }
     row.taken=t.taken; row.cur=t.cur; row.bal=t.bal;
+    from("pto",row,t,{taken:row.taken,cur:row.cur,bal:row.bal});
   });
   stAutofill();
   const s=stSum(), t=p.totals, checks=[];
@@ -3848,9 +4289,17 @@ function scanApplyStub(rows,grid){
   if(t.tax) chk("Taxes",s.tax,t.tax[0]);
   if(t.ded) chk("Deductions",s.eeDed,t.ded[0]);
   if(t.net) chk("Net pay",s.cur.net,t.net[0]);
-  F.scan={checks,unmatched,full:!!p.full,jid,fixes:p.fixes||[],added,um:um.filter(x=>x.name),raw:rows,counts:{e:p.earnings.length,d:p.deductions.length,t:p.taxes.length}};
-  scanCtx=null;
+  F.scan={checks,unmatched,full:!!p.full,jid,fixes:p.fixes||[],added,um:um.filter(x=>x.name),src,tpl:r.tpl?{id:r.tpl.id,name:r.tpl.name}:null,why:r.why||"",near:r.near?r.near.name:"",taught:!!r.taught,lost:r.lost||[],raw:rows,counts:{e:p.earnings.length,d:p.deductions.length,t:p.taxes.length}};
+  stubScan.after=JSON.stringify(stubPlain(F));
   renderSheet();
+}
+// which template read this stub, and the way in to teaching
+function scanTplHTML(sc){
+  if(!stubScan||!stubScan.R) return "";
+  const l=S.stubTpls||[], pick=l.length?`<select style="flex:1;min-width:130px" aria-label="Read with" onchange="stubReread(this.value)">${l.map(t=>`<option value="${esc(t.id)}" ${sc.tpl&&sc.tpl.id===t.id?"selected":""}>Template: ${esc(t.name)}</option>`).join("")}<option value="auto" ${sc.tpl?"":"selected"}>Automatic reading</option></select>`:"";
+  const say=sc.taught?`Filled in from what you marked. The next paystub like this reads with “${esc(sc.tpl.name)}”.`:sc.tpl?`Read with your “${esc(sc.tpl.name)}” template.`:sc.why==="auto"?`Your “${esc(sc.near)}” template fits, but the automatic reading adds up better this time.`:l.length?"No template fits this layout yet. Teach it once and the next one reads the same way.":"Reads wrong? Teach it this layout once and the next one reads the same way.";
+  return `<div style="margin:6px 0"><div class="sub">${say}</div>${sc.lost&&sc.lost.length?`<div class="sub" style="color:var(--amber)">It may miss ${sc.lost.map(esc).join(", ")} next time: no printed name or heading close by.</div>`:""}
+    <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">${pick}<button class="btn" style="width:auto" onclick="trnOpen()">🎯 ${sc.tpl?"Teach fields":"Teach this layout"}</button></div></div>`;
 }
 function scanBannerHTML(){
   if(!F||!F.scan) return "";
@@ -3859,6 +4308,7 @@ function scanBannerHTML(){
   const un=sc.unmatched.length?`<div class="sub" style="color:var(--amber)">${sc.full?"Not on this stub, so set to 0 (delete any you no longer use)":"Not found on the scan (left as estimates / zeroed)"}: ${sc.unmatched.map(esc).join(", ")}</div>`:"";
   return `<div style="width:100%;border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px">
     <div style="font-weight:700;font-size:13px">📷 Scanned — read ${sc.counts.e} earnings, ${sc.counts.d} deductions, ${sc.counts.t} taxes</div>
+    ${scanTplHTML(sc)}
     <div class="hint" style="margin:4px 0">Check every amount against the paper before saving. OCR can misread digits.</div>
     ${chk||'<div class="sub">No printed totals found to cross-check.</div>'}${(sc.fixes||[]).map(x=>`<div class="sub" style="color:var(--amber)">Fixed a misread on ${esc(x.name)}: ${fmt(x.from)} → ${fmt(x.to)}, so it adds up to the stub's total. Check it on the paper.</div>`).join("")}${un}${scanPickHTML()}
     <div style="display:flex;justify-content:flex-end;margin-top:6px"><button class="btn" style="width:auto;padding:4px 12px;font-size:12px" onclick="scanCopyText(this)">Copy recognised text</button></div>
@@ -3910,6 +4360,288 @@ function scanMerge(i,oldName){
   stAutofill();
   renderSheet();
 }
+
+// ---- teaching the paystub reader ----
+// The last scanned stub stays in memory (never saved) so it can be shown, taught or read again another way.
+let stubScan=null, trn=null;
+const TRN={
+  earnings:{n:"Pay line",c:"#118A56",f:"rgba(24,160,100,.28)",k:{hours:["Hours","hrs"],rate:["Rate","rate"],cur:["This check","now"],ytd:["Year to date","ytd"]}},
+  taxes:{n:"Tax",c:"#C64040",f:"rgba(214,80,80,.26)",k:{cur:["This check","now"],ytd:["Year to date","ytd"]}},
+  deductions:{n:"Deduction",c:"#6D4FC4",f:"rgba(125,95,210,.26)",k:{eeCur:["You, this check","now"],eeYtd:["You, year to date","ytd"],erCur:["Employer, this check","emp"],erYtd:["Employer, year to date","emp ytd"]}},
+  pto:{n:"Time off",c:"#2563EB",f:"rgba(60,120,240,.24)",k:{taken:["Used","used"],cur:["Earned","earned"],bal:["Balance","left"]}},
+  total:{n:"Total",c:"#A56A00",f:"rgba(230,160,30,.32)",k:{gross:["Gross pay","gross"],tax:["Total taxes","taxes"],ded:["Total deductions","deds"],net:["Net pay","net"]}},
+  date:{n:"Date",c:"#0E7490",f:"rgba(20,150,180,.26)",k:{start:["Period start","start"],end:["Period end","end"],payDate:["Pay date","pay date"]}},
+};
+const trnKind=g=>g.s==="one"?(TPL_DATES.includes(g.k)?"date":"total"):g.s;
+function stubScanDrop(){ stubScan=null; trn=null; try{ if(window.Android&&typeof window.Android.scanPagesDrop==="function") window.Android.scanPagesDrop(); }catch(e){} }
+function tplById(id){ return (S.stubTpls||[]).find(t=>t.id===id)||null; }
+// "Read with" on the paystub sheet: another template, or none
+function stubReread(v){
+  if(!stubScan||!F) return;
+  if(!trnMayRefill()){ renderSheet(); return; }
+  const want=v==="auto"?"auto":(S.stubTpls||[]).map(t=>t.id).find(id=>String(id)===String(v));
+  const r=stubRead(stubScan.rows,stubScan.grid,S.stubTpls,stubScan.jid,want);
+  if(want!=="auto"&&!r.tpl){ alert("That template doesn't find its fields on this paystub."); renderSheet(); return; }
+  stubRefill(r);
+}
+// typed over something since the scan was filled in?
+function trnMayRefill(){ return !stubScan.after||JSON.stringify(stubPlain(F))===stubScan.after||confirm("Fill this paystub in again from the scan? What you typed since the scan is replaced."); }
+function stubPlain(f){ const {scan,...rest}=f; return rest; }
+function stubRefill(r){
+  if(stubScan.before) F=JSON.parse(stubScan.before);
+  scanFillStub(r);
+}
+function trnOpen(mode){
+  if(!stubScan||!stubScan.R.length) return;
+  const st=stubScan, r=st.read, t=r&&r.tpl, g=r&&r.tags?r:tplGuess(st.auto,st.R);
+  const j=S.jobs.find(x=>x.id===st.jid);
+  trn={R:st.R,tags:JSON.parse(JSON.stringify(g.tags)),names:{...g.names},pre:{...g.pre},sel:null,kind:"",whole:true,mode:mode||"fill",
+    tplId:t?t.id:null,name:t?t.name:(j?j.name:"")||"My paystub",place:r&&r.place||null,zoom:0,imgs:[],dirty:false,cells:{}};
+  trn.R.forEach(r=>r.cells.forEach(c=>trn.cells[c.id]=c));
+  (st.pages||[]).forEach((p,i)=>{ let u=""; try{ u=window.Android.scanPage(i)||""; }catch(e){} trn.imgs.push(u&&p&&p.w>0&&p.h>0?{u,w:p.w,h:p.h}:null); });
+  if(!trn.imgs.length||trn.imgs.some(x=>!x)||trn.R.some(r=>r.cells.some(c=>!c.q)||r.pg>=trn.imgs.length)) trn.imgs=[];   // no photo: draw the words instead
+  trnBox();
+  document.getElementById("sheetHost").innerHTML=`
+    <div class="overlay" style="align-items:stretch;background:var(--bg)"><div style="display:flex;flex-direction:column;width:100%;height:100%;padding-top:env(safe-area-inset-top,0px)">
+      <div style="padding:10px 14px 8px;border-bottom:1px solid var(--line)">
+        <div style="display:flex;align-items:center;gap:8px">
+          <div style="font-weight:700;font-size:16px;flex:1">Teach this paystub</div>
+          <button class="btn ghost" style="padding:6px 12px" aria-label="Zoom out" onclick="trnZoom(-1)">−</button>
+          <button class="btn ghost" style="padding:6px 12px" aria-label="Zoom in" onclick="trnZoom(1)">+</button>
+        </div>
+        <div class="hint" style="margin-top:4px">Colored numbers are what Ledger thinks it knows. Tap any number or date to fix it or add it.</div>
+      </div>
+      <div id="trnScroll" style="flex:1;min-height:0;overflow:auto;background:var(--panel2)" onclick="trnClick(event)"><svg id="trnSvg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${trn.W} ${trn.H}" style="display:block;background:#fff">${trnPageHTML()}<g id="trnG"></g></svg></div>
+      <div id="trnPanel" style="border-top:1px solid var(--line);background:var(--panel);padding:10px 14px calc(12px + env(safe-area-inset-bottom,0px));max-height:52vh;overflow-y:auto"></div>
+    </div></div>`;
+  trnZoom(0); trnPaint();
+}
+// page sizes and where each cell is drawn: on the photo when there is one, else on a clean copy of the words
+function trnBox(){
+  const T=trn; T.top=[]; let y=0, W=0;
+  if(T.imgs.length) T.imgs.forEach(p=>{ T.top.push(y); y+=p.h+30; W=Math.max(W,p.w); });
+  else{ const x0=Math.min(...T.R.flatMap(r=>r.segs.map(s=>s.x0))), m=T.R[0].h; T.dx=m-x0; T.dy=m*1.5-T.R[0].cy; W=Math.max(...T.R.flatMap(r=>[...r.cells,...r.segs].map(c=>c.x1)))+T.dx+m; y=T.R[T.R.length-1].cy+T.dy+m*2; }
+  T.W=Math.ceil(W); T.H=Math.ceil(y);
+}
+function trnQuad(c){
+  const T=trn; if(T.imgs.length){ const t=T.top[c.pg]; return c.q.map((v,i)=>i%2?v+t:v); }
+  const a=c.x0+T.dx, b=c.x1+T.dx, y=c.cy+T.dy, h=c.h*0.55; return [a,y-h,b,y-h,b,y+h,a,y+h];
+}
+function trnPageHTML(){
+  const T=trn;
+  if(T.imgs.length) return T.imgs.map((p,i)=>`<image href="${p.u}" x="0" y="${T.top[i]}" width="${p.w}" height="${p.h}"/>`).join("");
+  return T.R.map(r=>[...r.segs.flatMap(s=>s.words),...r.cells].map(w=>`<text x="${Math.round(w.x0+T.dx)}" y="${Math.round(r.cy+T.dy+r.h*0.35)}" font-size="${Math.round(r.h*0.95)}" textLength="${Math.max(1,Math.round(w.x1-w.x0))}" lengthAdjust="spacingAndGlyphs" font-family="sans-serif" fill="#1A2130">${esc(w.t)}</text>`).join("")).join("");
+}
+function trnMarksHTML(){
+  const T=trn, sel=T.sel&&T.cells[T.sel];
+  return Object.values(T.cells).map(c=>{
+    const g=T.tags[c.id], q=trnQuad(c), p=[0,2,4,6].map(i=>q[i].toFixed(1)+","+q[i+1].toFixed(1)).join(" "), on=c.id===T.sel, d=g&&TRN[trnKind(g)], fs=c.h*0.62;
+    return `<polygon points="${p}" fill="${d?d.f:"rgba(0,0,0,0)"}" stroke="${on?"#D97706":d?d.c:"#8A94A6"}" stroke-width="${(c.h*(on?0.16:d?0.07:0.04)).toFixed(1)}"${d?"":` stroke-dasharray="${(c.h*0.15).toFixed(1)}"`}/>`+
+      (d?`<text x="${q[0].toFixed(1)}" y="${(q[1]-c.h*0.08).toFixed(1)}" font-size="${fs.toFixed(1)}" font-family="sans-serif" font-weight="700" fill="${d.c}" stroke="#fff" stroke-width="${(fs*0.22).toFixed(1)}" paint-order="stroke">${d.k[g.k][1]}</text>`:"");
+  }).join("");
+}
+function trnPaint(){ const g=document.getElementById("trnG"); if(g) g.innerHTML=trnMarksHTML(); const p=document.getElementById("trnPanel"); if(p) p.innerHTML=trnPanelHTML(); }
+function trnZoom(d){
+  const T=trn, svg=document.getElementById("trnSvg"), sc=document.getElementById("trnScroll"); if(!T||!svg||!sc) return;
+  const w=sc.clientWidth||400, was=T.zoom;
+  if(!d){ const h=tplMed(T.R.map(r=>r.h))*w/T.W; T.zoom=Math.min(3,Math.max(1,9/h)); }   // start big enough to read
+  else T.zoom=Math.min(6,Math.max(1,T.zoom*(d>0?1.35:1/1.35)));
+  const cx=(sc.scrollLeft+w/2)/(was||1), cy=(sc.scrollTop+(sc.clientHeight||0)/2)/(was||1);
+  svg.style.width=Math.round(w*T.zoom)+"px"; svg.style.height=Math.round(w*T.zoom*T.H/T.W)+"px";
+  if(was){ sc.scrollLeft=cx*T.zoom-w/2; sc.scrollTop=cy*T.zoom-(sc.clientHeight||0)/2; }
+}
+// a finger is bigger than a number: take the nearest one
+function trnClick(ev){
+  const svg=document.getElementById("trnSvg"); if(!trn||!svg) return;
+  const b=svg.getBoundingClientRect(); if(!b.width) return;
+  const k=trn.W/b.width, id=trnNear((ev.clientX-b.left)*k,(ev.clientY-b.top)*k,22*k); if(id) trnTap(id);
+}
+function trnNear(x,y,reach){
+  let b=null; Object.values(trn.cells).forEach(c=>{ const q=trnQuad(c), x0=Math.min(q[0],q[6]), x1=Math.max(q[2],q[4]), y0=Math.min(q[1],q[3]), y1=Math.max(q[5],q[7]);
+    const d=Math.hypot(Math.max(x0-x,0,x-x1),Math.max(y0-y,0,y-y1)); if(d<=reach&&(!b||d<b.d)) b={d,id:c.id}; });
+  return b&&b.id;
+}
+function trnTap(id){ const c=trn.cells[id]; if(!c) return; trn.sel=id; const g=trn.tags[id]; trn.kind=g?trnKind(g):c.date?"date":trnLineKind(c); trnPaint(); trnShow(c); }
+// the panel just grew over the bottom of the photo: keep the tapped number in sight
+function trnShow(c){
+  const svg=document.getElementById("trnSvg"), sc=document.getElementById("trnScroll"); if(!svg||!sc) return;
+  const k=svg.getBoundingClientRect().width/trn.W, q=trnQuad(c); if(!k) return;
+  const y0=Math.min(q[1],q[3])*k, y1=Math.max(q[5],q[7])*k, H=sc.clientHeight;
+  if(y1+24>sc.scrollTop+H) sc.scrollTop=y1+24-H; else if(y0-24<sc.scrollTop) sc.scrollTop=Math.max(0,y0-24);
+}
+function trnLineKind(c){ const s=c.seg.nums.map(n=>trn.tags[n.id]).find(g=>g&&g.s!=="one"); return s?s.s:""; }
+function trnPickKind(k){ trn.kind=k; trnPaint(); }
+function trnName(v){ const c=trn.cells[trn.sel]; if(!c) return; trn.names[c.seg.id]=String(v||"").trim()||c.seg.lab; trn.dirty=true; }
+function trnNamePick(v){ trnName(v); trnPaint(); }
+function trnClear(line){ const c=trn.cells[trn.sel]; if(!c) return; (line?c.seg.nums:[c]).forEach(n=>{ delete trn.tags[n.id]; }); trn.dirty=true; trnPaint(); }
+// put one number (or its whole column) down as column k of kind
+function trnSet(k){
+  const T=trn, c=T.cells[T.sel]; if(!c) return; const kind=T.kind; T.dirty=true;
+  if(kind==="date"||kind==="total"){
+    Object.keys(T.tags).forEach(id=>{ const g=T.tags[id]; if(g.s==="one"&&g.k===k) delete T.tags[id]; });
+    if(kind==="total") c.seg.nums.forEach(n=>{ if((T.tags[n.id]||{}).s!=="one") delete T.tags[n.id]; });   // a total isn't a line
+    T.tags[c.id]={s:"one",k}; trnPaint(); return;
+  }
+  const put=n=>{
+    n.seg.nums.forEach(x=>{ const g=T.tags[x.id]; if(!g||x===n) return;
+      if(g.s==="one") return;
+      if(g.s!==kind){   // the line changed what it is: this check stays this check, year to date stays year to date
+        const to=g.k===tplMain(g.s)?tplMain(kind):g.k===tplYtd(g.s)&&kind!=="pto"?tplYtd(kind):"";
+        if(to) T.tags[x.id]={s:kind,k:to}; else delete T.tags[x.id];
+      }
+      const h=T.tags[x.id]; if(h&&h.s===kind&&h.k===k) delete T.tags[x.id]; });
+    T.tags[n.id]={s:kind,k}; if(!T.names[n.seg.id]) T.names[n.seg.id]=n.seg.lab;
+  };
+  put(c); if(T.whole) trnColumn(c).forEach(put);
+  trnPaint();
+}
+// the other numbers in the same column of the same table
+function trnColumn(c){
+  const T=trn, out=[], val=n=>scanCents(Math.abs(n.val)), gaps=T.R.slice(1).filter((r,i)=>T.R[i].pg===r.pg).map((r,i)=>r.cy-T.R[r.i-1].cy), far=Math.max(c.h*2.2,tplMed(gaps)*1.8), fits=n=>n.num&&n!==c&&tplSegCol(n,{x1:c.x1,xc:(c.x0+c.x1)/2})<c.h*1.2, zone=(r,x)=>r.segs.find(s=>s.lab&&Math.abs(s.x0-x)<c.h*2.5);
+  [-1,1].forEach(step=>{
+    let last=c.cy;
+    for(let r=c.ri+step;r>=0&&r<T.R.length;r+=step){
+      const row=T.R[r]; if(row.pg!==c.pg||Math.abs(row.cy-last)>far) break;
+      const s=zone(row,c.seg.x0);
+      if(!s){ if(row.cells.some(fits)) break; continue; }
+      if(!s.nums.length||tplIsTotal(s.lab)||/^(gross|net) (pay|check|earnings|wages)/.test(scanNorm(s.lab))) break;
+      if(s.nums.some(n=>(T.tags[n.id]||{}).s==="one")) break;
+      last=row.cy; const n=s.nums.find(fits); if(!n) continue;
+      if(step>0&&out.length&&val(n)===out.reduce((a,x)=>a+val(x),val(c))) break;   // it adds up the ones above: a total
+      out.push(n);
+    }
+  });
+  return out;
+}
+function trnStub(){ return scanFinish(tplStub(trn.R,trn.tags,trn.names,trn.pre),stubScan.rows.map(scanFixText)); }
+function trnPanelHTML(){
+  const T=trn, c=T.sel&&T.cells[T.sel], chip=(on,act,lbl,col)=>`<button class="btn ${on?"":"ghost"}" style="padding:8px 11px;font-size:13px;min-height:40px${on&&col?`;border-color:${col};color:${col};background:transparent`:""}" onclick="${act}">${lbl}</button>`;
+  const foot=`<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+      <button class="btn ghost" onclick="trnClose()">Cancel</button><button class="btn green" onclick="trnSave()">${T.tplId!=null?"Update template":"Save template"}</button></div>`;
+  if(!c){
+    const p=trnStub(), t=p.totals, sum=(k,f)=>scanSumCents(p[k],f), n=p.earnings.length+p.taxes.length+p.deductions.length;
+    const chk=(lbl,has,cents,k)=>!has?"":!t[k]?`<div class="sub" style="color:var(--amber)">${lbl}: no printed total tapped yet</div>`:`<div class="sub" style="color:var(--${cents===scanCents(t[k][0])?"green":"amber"})">${cents===scanCents(t[k][0])?"✓":"⚠"} ${lbl} add up to ${fmt(cents/100)}${cents===scanCents(t[k][0])?"":`, the stub says ${fmt(t[k][0])}`}</div>`;
+    return `<label class="fld"><span>Template name</span><input value="${esc(T.name)}" onchange="trn.name=this.value.trim()||trn.name" placeholder="Employer"></label>
+      <div style="margin-top:8px">${n?chk("Pay lines",p.earnings.length,sum("earnings","cur"),"gross")+chk("Taxes",p.taxes.length,sum("taxes","cur"),"tax")+chk("Deductions",p.deductions.length,sum("deductions","eeCur"),"ded"):'<div class="sub">Nothing is marked yet. Tap a number to start.</div>'}
+      ${p.payDate?"":'<div class="sub" style="color:var(--amber)">Pay date: not marked yet</div>'}</div>${foot}`;
+  }
+  const g=T.tags[c.id], K=TRN[T.kind], one=T.kind==="date"||T.kind==="total";
+  const kinds=(c.date?["date"]:["earnings","taxes","deductions","pto","total"]).map(k=>chip(T.kind===k,`trnPickKind('${k}')`,TRN[k].n,TRN[k].c)).join("");
+  const cols=K?Object.keys(K.k).map(k=>chip(!!g&&trnKind(g)===T.kind&&g.k===k,`trnSet('${k}')`,K.k[k][0],K.c)).join(""):"";
+  let name="";
+  if(K&&!one){
+    const have=(F&&F[T.kind]||[]).map(x=>x.name||x.plan).filter(Boolean), cur=T.names[c.seg.id]||c.seg.lab;
+    name=`<label class="fld" style="margin-top:8px"><span>${c.seg.lab?`Printed as “${esc(c.seg.lab)}”. Save it as`:"No name is printed beside this. Name it"}</span><input id="trnNm" value="${esc(cur)}" onchange="trnName(this.value)"></label>
+      ${have.length?`<div style="display:flex;gap:6px;overflow-x:auto;padding:6px 0 2px">${have.map((h,i)=>`<button class="btn ghost" style="padding:5px 10px;font-size:12px;white-space:nowrap${h===cur?";border-color:var(--blue);color:var(--blue)":""}" onclick="trnNamePick(F[trn.kind][${(F[T.kind]||[]).findIndex(x=>(x.name||x.plan)===h)}]['${T.kind==="pto"?"plan":"name"}'])">${esc(h)}</button>`).join("")}</div>`:""}
+      <label style="display:flex;align-items:center;gap:8px;margin-top:6px;font-size:13px"><input type="checkbox" style="width:18px;height:18px" ${T.whole?"checked":""} onchange="trn.whole=this.checked"> Mark the whole column at once</label>`;
+  }
+  return `<div style="display:flex;align-items:baseline;gap:8px"><span class="mono" style="font-weight:700;font-size:17px">${esc(c.t)}</span><span class="sub" style="flex:1;min-width:0;margin:0">${esc(c.seg.lab)}</span><button class="btn ghost" style="padding:6px 12px" onclick="trn.sel=null;trnPaint()">Done</button></div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${kinds}</div>
+    ${cols?`<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line)">${cols}</div>`:""}${name}
+    ${g?`<div style="display:flex;gap:6px;margin-top:8px">${chip(false,"trnClear(false)","Not this number")}${one?"":chip(false,"trnClear(true)","Leave out this line")}</div>`:""}
+    <div class="hint" style="margin-top:8px">Read wrong, like 3.38 for 3.98? Fix the amount on the paystub after this.</div>`;
+}
+function trnClose(){
+  if(trn&&trn.dirty&&!confirm("Leave without saving what you taught?")) return;
+  const m=trn&&trn.mode; trn=null;
+  if(m==="after"){ stubScanDrop(); closeSheet(); render(); return; }
+  if(editing&&editing.tab==="stub"&&F) renderSheet(); else closeSheet();
+}
+// learn from the tapped fields and keep it. Returns the saved template.
+function trnLearn(T){
+  const old=T.tplId!=null?tplById(T.tplId):null, t=tplLearn(T.R,T.tags,T.names,T.pre);
+  if(old) tplMerge(old,t,T.R,T.place||tplPlace(old,T.R));
+  Object.assign(t,{id:old?old.id:Date.now(),name:T.name,jid:old?old.jid:stubScan.jid,at:dayKey(),used:old?old.used||0:0,last:old?old.last||"":""});
+  checkpoint();
+  S.stubTpls=old?S.stubTpls.map(x=>x.id===old.id?t:x):[...(S.stubTpls||[]),t];
+  persist();
+  return t;
+}
+function trnSave(){
+  const T=trn, g=Object.values(T.tags);
+  if(!g.some(x=>x.s==="earnings"&&x.k==="cur")){ alert("Mark at least one pay line's amount for this check first."); return; }
+  const dup=(S.stubTpls||[]).find(t=>t.id!==T.tplId&&scanNorm(t.name)===scanNorm(T.name));
+  if(dup&&!confirm(`You already have a template called ${dup.name}. Keep both?`)) return;
+  const t=trnLearn(T), p=trnStub(), place=tplPlace(t,T.R);
+  p.full=g.some(x=>x.s==="earnings")&&g.some(x=>x.s==="taxes");
+  // fields the template can't find again by itself, on the very photo it was taught on
+  const back=tplRead(t,T.R,place).tags, lost=Object.keys(T.tags).filter(id=>!back[id]||back[id].k!==T.tags[id].k).map(id=>T.cells[id].t);
+  const mode=T.mode; trn=null;
+  if(mode==="after"){ stubScanDrop(); closeSheet(); render(); undoToast(`Saved the ${t.name} template`); return; }
+  if(!(editing&&editing.tab==="stub"&&F)) openStub(stubScan.jid);
+  if(trnMayRefill()) stubRefill({p,tpl:t,read:{tags:T.tags,names:T.names,pre:T.pre,place},R:T.R,taught:true,lost});
+  else{ stubScan.read={tpl:t,tags:T.tags,names:T.names,pre:T.pre,place}; if(F.scan) F.scan.tpl={id:t.id,name:t.name}; renderSheet(); }
+}
+// What you changed on the sheet after a scan that the photo can teach: an amount taken from the wrong spot,
+// a line you deleted, a line you renamed. A misread digit isn't one, because the right number isn't on the photo's text.
+function stubFixes(){
+  const sc=F&&F.scan; if(!sc||!sc.src||!stubScan||!stubScan.R.length) return null;
+  const r=stubScan.read, g=r&&r.tags?r:tplGuess(stubScan.auto,stubScan.R), tags=JSON.parse(JSON.stringify(g.tags)), names={...g.names}, pre={...g.pre};
+  const cells=stubScan.R.flatMap(x=>x.cells); let n=0;
+  const nums=id=>{ const [ri,k]=id.split("/").map(Number), sg=stubScan.R[ri]&&stubScan.R[ri].segs[k]; return sg?sg.nums:[]; };
+  sc.src.forEach(x=>{
+    if(!x.l) return; const line=nums(x.l);
+    if(!F[x.s].includes(x.row)){ line.forEach(c=>{ if(tags[c.id]&&tags[c.id].s!=="one"){ delete tags[c.id]; } }); n++; return; }
+    const nm=x.row.name||x.row.plan||""; if(nm&&nm!==x.name){ names[x.l]=nm; n++; }
+    if(x.s==="deductions"&&x.row.pretax&&x.row.pretax!==x.pre) pre[x.l]=x.row.pretax;
+    Object.keys(x.v).forEach(k=>{
+      const now=r2(x.row[k]||0); if(now===r2(x.v[k]||0)||!now) return;
+      const same=c=>c.num&&Math.abs(c.val)===now&&(tags[c.id]||{}).s!=="one", c=line.find(same)||(cells.filter(same).length===1&&/[.,]\d/.test(cells.find(same).t)?cells.find(same):null);
+      if(!c||c.seg.id!==x.l) return;
+      line.forEach(o=>{ const t=tags[o.id]; if(t&&t.s===x.s&&t.k===k) delete tags[o.id]; });
+      tags[c.id]={s:x.s,k}; n++;
+    });
+  });
+  return n?{n,tags,names,pre}:null;
+}
+// after saving a stub you had to correct: offer to keep the corrections for next time
+function stubTeachAsk(fx){
+  const r=stubScan.read, t=r&&r.tpl, j=S.jobs.find(x=>x.id===stubScan.jid);
+  stubScan.fx={...fx,t};
+  document.getElementById("sheetHost").innerHTML=`<div class="overlay center"><div class="menu" style="padding:14px">
+    <div style="font-weight:700;font-size:15px">Paystub saved. Teach the scanner what you fixed?</div>
+    <div class="hint" style="margin:6px 0 8px">You changed ${fx.n} thing${fx.n>1?"s":""} it could get right next time. ${t?`This updates the ${esc(t.name)} template.`:`This saves a template for ${esc(j?j.name:"this job")}.`}</div>
+    <button onclick="stubTeachYes()">✓ &nbsp;Teach it</button>
+    <button onclick="stubTeachLook()">🎯 &nbsp;Look at the fields first</button>
+    <button class="d" onclick="stubScanDrop();closeSheet()">Not now</button></div></div>`;
+}
+function stubTeachT(){ const x=stubScan.fx, j=S.jobs.find(q=>q.id===stubScan.jid); return {R:stubScan.R,tags:x.tags,names:x.names,pre:x.pre,tplId:x.t?x.t.id:null,name:x.t?x.t.name:(j?j.name:"")||"My paystub",place:stubScan.read&&stubScan.read.place||null}; }
+function stubTeachYes(){ const t=trnLearn(stubTeachT()); stubScanDrop(); closeSheet(); render(); undoToast(`Saved the ${t.name} template`); }
+function stubTeachLook(){ const x=stubTeachT(); stubScan.read={...(stubScan.read||{}),tpl:stubScan.fx.t||null,tags:x.tags,names:x.names,pre:x.pre,place:x.place}; trnOpen("after"); trn.dirty=true; }
+
+// ---- the list of templates ----
+function openTpls(){
+  const l=S.stubTpls||[];
+  document.getElementById("sheetHost").innerHTML=`<div class="overlay center" onclick="if(event.target===this)closeSheet()"><div class="sheet centered">
+    <h3>Paystub templates</h3>
+    <div class="hint" style="margin-bottom:10px">One for each paystub layout. A scan picks the one that fits by itself, and falls back to the automatic reading when none does.</div>
+    ${l.map((t,i)=>{ const j=S.jobs.find(x=>x.id===t.jid), n=t.tables.reduce((a,x)=>a+x.rows.filter(r=>!r.skip).length,0);
+      return `<div class="row-item" onclick="openTpl(${i})"><div style="flex:1;min-width:0"><div class="name">${esc(t.name)}</div><div class="sub">${j&&scanNorm(j.name)!==scanNorm(t.name)?esc(j.name)+" · ":""}${n} line${n===1?"":"s"} · ${t.used?`used ${t.used} time${t.used===1?"":"s"}${t.last?`, last ${fmtDate(t.last)}`:""}`:"not used yet"}</div></div><span class="d">›</span></div>`; }).join("")||'<div class="empty">No templates yet.</div>'}
+    <div style="display:flex;justify-content:space-between;gap:8px;margin-top:12px"><button class="btn" onclick="tplScanNew()">📷 Scan and teach one</button><button class="btn ghost" onclick="closeSheet()">Close</button></div>
+  </div></div>`;
+}
+function tplScanNew(){ scanPickJob(true); }
+function openTpl(i){
+  const t=(S.stubTpls||[])[i]; if(!t) return openTpls();
+  const x=(a)=>`<button class="stdel" aria-label="Remove" onclick="${a}">×</button>`;
+  const tabs=t.tables.map((b,ti)=>`<div class="sec">${b.s==="pto"?"Time off":b.s} <span style="text-transform:none;letter-spacing:0">(${b.cols.map(c=>TRN[b.s].k[c.k][0].toLowerCase()).join(", ")})</span></div>
+    ${b.rows.map((r,ri)=>`<div style="display:flex;gap:8px;align-items:center;margin-bottom:6px"><span class="sub" style="flex:1;min-width:0;margin:0">${esc(r.t||"(no printed name)")}</span>${r.skip?`<span class="sub" style="flex:1;margin:0">left out</span>`:`<input style="flex:1" value="${esc(r.as||r.t)}" onchange="tplRow(${i},${ti},${ri},this.value)">`}${x(`tplDrop(${i},${ti},${ri})`)}</div>`).join("")}`).join("");
+  document.getElementById("sheetHost").innerHTML=`<div class="overlay center" onclick="if(event.target===this)openTpls()"><div class="sheet centered">
+    <h3>${esc(t.name)}</h3>
+    <div class="frm">${fld("Template name","tplNm","text",t.name,`onchange="tplSet(${i},'name',this.value)"`)}
+      <label class="fld"><span>Job</span><select onchange="tplSet(${i},'jid',this.value)">${S.jobs.map(j=>`<option value="${j.id}" ${j.id===t.jid?"selected":""}>${esc(j.name)}</option>`).join("")}</select></label></div>
+    <div class="hint" style="margin-top:10px">Left: what's printed on the stub. Right: the line it goes to in Ledger. No amounts are kept here.</div>
+    ${tabs}
+    ${t.ones.length?`<div class="sec">Dates and totals</div>${t.ones.map((o,k)=>`<div style="display:flex;gap:8px;align-items:center"><span class="sub" style="flex:1;margin:0">${TRN[o.d?"date":"total"].k[o.k][0]}</span><span class="sub" style="flex:1;min-width:0;margin:0">${esc([o.l,o.a].filter(Boolean).join(" · ")||"by position")}</span>${x(`tplDropOne(${i},${k})`)}</div>`).join("")}`:""}
+    <div class="hint" style="margin-top:10px">To move a field, scan a stub, then tap Teach fields on the paystub.</div>
+    <div style="display:flex;justify-content:space-between;gap:8px;margin-top:12px"><button class="btn danger" onclick="tplDel(${i})">Delete template</button><button class="btn ghost" onclick="openTpls()">Done</button></div>
+  </div></div>`;
+}
+function tplSet(i,k,v){ const t=S.stubTpls[i]; checkpoint(); if(k==="name") t.name=String(v).trim()||t.name; else { const j=S.jobs.find(j=>String(j.id)===String(v)); if(j) t.jid=j.id; } persist(); openTpl(i); }
+function tplRow(i,ti,ri,v){ const r=S.stubTpls[i].tables[ti].rows[ri]; checkpoint(); v=String(v).trim(); r.as=v&&v!==r.t?v:""; persist(); }
+function tplDrop(i,ti,ri){ const t=S.stubTpls[i], b=t.tables[ti]; checkpoint(); if(b.rows[ri].skip||!b.rows[ri].t) b.rows.splice(ri,1); else b.rows[ri]={t:b.rows[ri].t,as:"",skip:1}; if(!b.rows.length) t.tables.splice(ti,1); persist(); openTpl(i); }
+function tplDropOne(i,k){ const t=S.stubTpls[i], o=t.ones[k]; checkpoint(); t.ones.splice(k,1); t.tables.forEach(b=>{ if(b.tot&&b.tot.k===o.k) delete b.tot; }); persist(); openTpl(i); }
+function tplDel(i){ const t=S.stubTpls[i]; if(!confirm(`Delete the ${t.name} template? Your saved paystubs stay as they are.`)) return; checkpoint(); S.stubTpls.splice(i,1); persist(); openTpls(); undoToast(`Deleted the ${t.name} template`); }
 
 // ---- receipt: review, then log as an expense ----
 // Which of your budget categories fits this kind of store: by the category's name, in order.
@@ -6798,6 +7530,7 @@ window.ledgerBack=function(){
     const host=document.getElementById("sheetHost");
     if(host&&host.innerHTML.trim()){
       if(apShown()){ apLaterAll(); return true; }
+      if(trn){ if(trn.sel){ trn.sel=null; trnPaint(); } else trnClose(); return true; }
       if(editing&&editing.tab==="stub") tryCloseSheet(); else closeSheet();
       return true;
     }

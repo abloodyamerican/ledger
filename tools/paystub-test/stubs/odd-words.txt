@@ -1,0 +1,20 @@
+NORTHWIND SAMPLE LLC                                     Statement of Pay
+Worker: Pat Example                        Paid On   12/04/2026
+Cycle   11/15/2026 to 11/28/2026
+
+What You Earned           Units      Per Unit         Now        So Far
+Base Time                 80.00         21.00    1,680.00     36,960.00
+Extra Time                 5.50         31.50      173.25      1,953.00
+Phone Help                                          30.00        660.00
+All Earned                                       1,883.25     39,573.00
+
+What We Held Back                                     Now        So Far
+US Treasury                                        162.40      3,410.10
+NC Revenue                                          71.15      1,494.15
+Old Age Ins                                        116.76      2,453.53
+Hosp Ins                                            27.31        573.81
+Tooth Cover                                         11.00        242.00
+Savings Plan                                        94.16      1,978.65
+All Held                                           482.78     10,152.24
+
+You Take Home                                    1,400.47     29,420.76
