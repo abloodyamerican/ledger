@@ -373,5 +373,71 @@ check("extra: shown on Debt and Investments, and fills the plan", () => {
   a.run("extraInfo()"); assert(!/NaN|undefined|Invalid Date/.test(a.html("sheetHost"))); assert(a.html("sheetHost").includes("$2,200.00"));
 });
 
+// ---------- recurring deposits ----------
+const rec = (o = {}) => ({ id: 70, from: "cash:1", to: "invest:6", amt: 25, freq: "weekly", date: "2026-12-14", done: "2026-12-11", ...o });
+const paid = (a, o) => open({ ...month(), monthly: [rent, power], jobs: [{ ...job([stub("2026-12-11")]), depositTo: "1" }], recur: [].concat(a), ...o }, "2026-12-12");
+const isos = (a, code) => a.get(`(${code}).map(d=>ymd(d))`).join(" ");
+check("recurring: dates for every schedule", () => {
+  const a = paid([]), f = (o, to) => isos(a, `recurDates(${JSON.stringify(rec(o))},new Date("${to}T00:00"))`);
+  assert.equal(f({}, "2026-12-31"), "2026-12-14 2026-12-21 2026-12-28");
+  assert.equal(f({ freq: "biweekly" }, "2027-01-15"), "2026-12-14 2026-12-28 2027-01-11");
+  assert.equal(f({ freq: "monthly", date: "2026-12-31" }, "2027-03-31"), "2026-12-31 2027-01-31 2027-02-28 2027-03-31");
+  assert.equal(f({ freq: "semimonthly", date: "2026-12-15", day2: 1 }, "2027-01-15"), "2026-12-15 2027-01-01 2027-01-15");
+  assert.equal(f({ done: "2026-12-21" }, "2026-12-31"), "2026-12-28"); assert.equal(f({ off: true }, "2026-12-31"), ""); assert.equal(f({ from: "cash:99" }, "2026-12-31"), "");
+});
+check("recurring: comes out of Safe till payday and the extra, once each", () => {
+  const b = paid([]), a = paid(rec()); // by the Dec 25 check: the 14th and 21st. By Jan 8: 28th and 4th too
+  near(b.get("calc().afterBills") - a.get("calc().afterBills"), 50);
+  near(b.get("extraCash(calc()).now") - a.get("extraCash(calc()).now"), 50); near(b.get("extraCash(calc()).month") - a.get("extraCash(calc()).month"), 100);
+  near(a.get("calc().netWorth"), b.get("calc().netWorth"), "net worth"); near(a.get("calc().recurMonth"), 108.33);
+  a.run("safeInfo()"); assert(a.html("sheetHost").includes("Recurring deposits by then"));
+  near(b.get("rbPlan().gap") - a.get("rbPlan().gap"), 108.33);
+});
+check("recurring: only counts when it leaves your spendable cash", () => {
+  const cash = [...month().cash, { id: 3, name: "Second Checking", amt: 50 }, { id: 4, name: "Gas Card", amt: 40 }], misc = [{ id: 8, name: "Gas", sync: true, syncFrom: ["cash:4"], budget: 0, spent: 0 }];
+  const out = o => paid(rec(o), { cash, misc }).get("calc().recurDueTotal");
+  near(out({ to: "cash:3" }), 0, "between everyday accounts"); near(out({ to: "cash:2" }), 50, "to savings"); near(out({ to: "cash:4" }), 50, "to a set-aside account"); near(out({ to: "" }), 50, "not in Ledger");
+  near(out({ from: "cash:2" }), 0, "from savings"); near(out({ from: "cash:4" }), 0, "from a set-aside account");
+});
+check("recurring: warns when they'd run the account too low", () => {
+  assert.equal(paid(rec()).get("recurWarnings().length"), 0);
+  const a = paid([rec({ amt: 900 }), rec({ id: 71, amt: 200, date: "2026-12-16", to: "" })]);
+  // 2000 -900 (14th) -200 (16th) = 900, -80 power on the 20th, -900 on the 21st = -80
+  const w = a.get("recurWarnings()")[0]; near(w.hit.bal, 900 - 900); assert.equal(a.get("ymd(recurWarnings()[0].hit.when)"), "2026-12-21");
+  a.run("setTab('invest')"); assert(a.html("app").includes("Checking would be at $0.00 on Dec 21, under the $100.00 you keep there"));
+  assert(a.get("collectAlerts()").some(x => x.title === "Recurring deposits may be too much"));
+});
+check("recurring: paychecks and bills on that account count in the warning", () => {
+  const bill = { ...power, amt: 1500, acct: "Checking" }, t = rec({ amt: 450, date: "2026-12-28" });
+  // 2000 - 1500 (20th) + 1280 (25th) - 450 (28th) ... stays above 100
+  const a = paid(t, { monthly: [bill] }), w = a.get("accountAhead(S.cash[0])"); near(w.events.reduce((s, e) => s + e.amt, 0), -1500 + 1280 * 2 - 450 * 3); assert.equal(w.hit, null);
+  // the paycheck's account isn't known: only look as far as the day before it
+  assert.equal(paid(t, { monthly: [bill], jobs: [job([stub("2026-12-11")])] }).get("ymd(accountAhead(S.cash[0]).end)"), "2026-12-24");
+});
+check("recurring: asks when the day comes, and yes moves the money once", () => {
+  const d = { ...month(), monthly: [rent, { ...power, due: 28 }], recur: [rec()] }, a = open(d, "2026-12-21");
+  assert(a.get("openRecurAsk()")); near(a.get("calc().recurDueTotal"), 50, "still to come until answered");
+  a.run("recurAnswer(70,'2026-12-14','move')"); near(a.get("S.cash[0].amt"), 1975); near(a.get("S.invest[0].amt"), 35); assert.equal(a.get("recurPending().length"), 1); assert(a.html("sheetHost").includes("Dec 21"));
+  a.run("recurAnswer(70,'2026-12-21','yes')"); near(a.get("S.cash[0].amt"), 1975); assert.equal(a.get("recurPending().length"), 0); assert.equal(a.html("sheetHost"), "");
+  assert.equal(a.get("ymd(recurNext(S.recur[0]))"), "2026-12-28"); a.run("doUndo();doUndo()"); near(a.get("S.cash[0].amt"), 2000);
+  const b = open(d, "2026-12-14"); b.run("recurAnswer(70,'2026-12-14','later')"); assert.equal(b.get("recurPending().length"), 0); near(b.get("calc().recurDueTotal"), 25);
+});
+check("recurring: add, change the date, skip, pause, delete", () => {
+  const a = paid([]); a.run("openRecur(null);recurSet('amt','40');recurSet('to','invest:6');recurSet('date','2026-12-12');saveRecur()");
+  assert.equal(a.get("S.recur.length"), 1); assert.equal(a.get("recurPending().length"), 1, "today counts"); assert.deepEqual(a.saved().recur[0].from, "cash:1");
+  a.run("closeSheet();openRecur(S.recur[0].id)"); assert(/\$173\.33 a month/.test(a.html("sheetHost"))); a.run("recurSet('date','2026-12-17');saveRecur()"); assert.equal(isos(a, 'recurDates(S.recur[0],new Date("2026-12-31T00:00"))'), "2026-12-17 2026-12-24 2026-12-31");
+  a.run("openRecur(S.recur[0].id);recurSkip()"); assert.equal(a.get("ymd(recurNext(S.recur[0]))"), "2026-12-24");
+  a.run("openRecur(S.recur[0].id);recurSet('amt','60');saveRecur()"); assert.equal(a.get("ymd(recurNext(S.recur[0]))"), "2026-12-24", "a new amount keeps the skip"); near(a.get("S.recur[0].amt"), 60);
+  a.run("openRecur(S.recur[0].id);F.off=!F.off;saveRecur()"); near(a.get("calc().recurDueTotal"), 0); a.run("setTab('invest')"); assert(a.html("app").includes("Paused"));
+  a.run("openRecur(S.recur[0].id);delRecur()"); assert.equal(a.get("S.recur.length"), 0);
+});
+check("recurring: follows an account moved to Investments, and survives a deleted one", () => {
+  const cash = [...month().cash, { id: 3, name: "Trading", amt: 50 }], a = paid(rec({ to: "cash:3" }), { cash, monthly: [rent, power], jobs: [job([])] });
+  a.confirms?.push?.(true); a.run("openEdit('cash',3);cashToInvest()"); assert.equal(a.get("S.recur[0].to"), "invest:3"); assert.equal(a.get("recurToName(S.recur[0])"), "Trading");
+  a.run("S.cash=S.cash.filter(x=>x.id!==1)"); near(a.get("calc().recurDueTotal"), 0); a.run("setTab('accounts')"); assert(a.html("app").includes("is gone. Tap to pick another"));
+  for (const s of ["openRecur(70)", "openRecur(null)", "openAddMenu()"]) { a.run("closeSheet();" + s); assert(!/NaN|undefined|Invalid Date/.test(a.html("sheetHost")), s); }
+  assert(open({}, "2026-12-12").get("Array.isArray(S.recur)"));
+});
+
 console.log(failed ? `\n${failed} of ${ran} money checks FAILED` : `\n${ran} money checks passed`);
 process.exit(failed || !ran ? 1 : 0);
