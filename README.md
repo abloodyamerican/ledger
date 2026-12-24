@@ -6,6 +6,9 @@ A personal finance tracker for Android. Your data stays on your phone. It's a si
 
 - **Budget:** bills, categories, accounts, a minimum to keep in each account, and a monthly cycle with past months and undo/redo.
 - **Debt payoff:** highest rate first by default, or cards over your usage target first, or smallest first. Add what extra you can pay and see the payoff month and total interest. "Don't pay early" keeps a debt on its own schedule.
+- **Extra this month:** what your cash can spare after bills, recurring deposits, budgets and set-aside money, shown on Debt and Investments.
+- **Recurring deposits:** scheduled moves to an account or investment. They come out of Safe till payday before they leave, and you're warned if they'd run the account too low.
+- **Archived jobs:** still count for what they paid you this year, then drop off in January.
 - **Annual bills:** with a date, with no date, or optional with a separate total.
 - **Late bills:** a bill left unpaid when a month closes stays on the list until you say what happened to it.
 - **Paystubs:** enter stubs by hand or scan a photo or PDF (on-device OCR) to fill earnings, taxes and deductions.
