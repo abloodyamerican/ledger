@@ -1,0 +1,16 @@
+EXAMPLE WIDGET CO                                                        Check Date      11/20/2026
+100 Sample Street                                                        Period Start    11/01/2026
+Pat Example                                                              Period End      11/14/2026
+
+                    EARNINGS                                                        TAXES
+Pay Type            Pay Rate      Hours      Current          YTD        Tax Code             Current          YTD
+Regular Pay          20.0000      40.00       800.00    32,480.00        Federal Income        120.00     2,640.00
+Regular Pay          20.0000      36.00       720.00                     Social Security        97.96     2,155.12
+Overtime             30.0000       2.00        60.00     1,290.00        Medicare               22.91       504.02
+Total                             78.00     1,580.00    33,770.00        Total                 240.87     5,299.14
+
+                 GROSS           TAXES            DEDS         NET PAY
+CURRENT       1,580.00          240.87            0.00        1,339.13
+YTD          33,770.00        5,299.14            0.00       28,470.86
+
+Deposit Amount: 1,339.13

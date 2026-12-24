@@ -1,0 +1,22 @@
+SAMPLE STAFFING INC                Pay Date: 11/20/2026
+Pay Period: 11/08/2026 - 11/14/2026
+Pat Example
+
+Earnings              Rate     Hours      Current          YTD
+Regular Pay          18.50     38.00       703.00    15,466.00
+Overtime             27.75      2.00        55.50       499.50
+Shift 2              1.250     10.00        12.50       150.00
+Gross Pay                                  771.00    16,115.50
+
+Taxes                                     Current          YTD
+Fed Withholding                             52.10     1,146.20
+Social Security                             47.80       999.16
+Medicare                                    11.18       233.67
+Total Taxes                                111.08     2,379.03
+
+Deductions                                Current          YTD
+Dental                                       9.25       203.50
+Roth 401k                                   38.55       805.78
+Total Deductions                            47.80     1,009.28
+
+Net Pay                                    612.12    12,727.19

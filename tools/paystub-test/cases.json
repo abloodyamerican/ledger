@@ -1,0 +1,59 @@
+{
+  "expected": {
+    "side-by-side": {
+      "dates": {"start": "2026-11-01", "end": "2026-11-14", "payDate": "2026-11-20"},
+      "earnings": [["Regular Pay", 20, 72, 1440, 31680], ["Overtime", 30, 4, 120, 1350], ["Holiday Pay", 20, 8, 160, 640], ["WFH Stipend", 0, 0, 25, 550]],
+      "taxes": [["Federal Income", 141.2, 3106.4], ["Social Security", 106.64, 2346.08], ["Medicare", 24.94, 548.68], ["State Income", 58.3, 1282.6]],
+      "deductions": [["401k Plan", 87.25, 1919.5, 52.35], ["Medical Plan", 64.1, 1410.2, 180], ["Dental Plan", 12.5, 275, null], ["Vision Plan", 3.98, 87.56, null]],
+      "pto": [["Vacation", 8, 41.5], ["Sick", 0, 22.25]],
+      "totals": {"gross": 1745, "tax": 331.08, "ded": 167.83, "net": 1246.09},
+      "fixes": []
+    },
+    "one-table": {
+      "dates": {"start": "2026-11-08", "end": "2026-11-14", "payDate": "2026-11-20"},
+      "earnings": [["Regular Pay", 18.5, 38, 703, 15466], ["Overtime", 27.75, 2, 55.5, 499.5], ["Shift 2", 1.25, 10, 12.5, 150]],
+      "taxes": [["Fed Withholding", 52.1, 1146.2], ["Social Security", 47.8, 999.16], ["Medicare", 11.18, 233.67]],
+      "deductions": [["Dental", 9.25, 203.5, null], ["Roth 401k", 38.55, 805.78, null]],
+      "pto": [],
+      "totals": {"gross": 771, "tax": 111.08, "ded": 47.8, "net": 612.12},
+      "fixes": []
+    },
+    "split-weeks": {
+      "dates": {"start": "2026-11-01", "end": "2026-11-14", "payDate": "2026-11-20"},
+      "earnings": [["Regular Pay", 20, 40, 800, 32480], ["Regular Pay", 20, 36, 720, null], ["Overtime", 30, 2, 60, 1290]],
+      "taxes": [["Federal Income", 120, 2640], ["Social Security", 97.96, 2155.12], ["Medicare", 22.91, 504.02]],
+      "deductions": [],
+      "pto": [],
+      "totals": {"gross": 1580, "tax": 240.87, "ded": 0, "net": 1339.13},
+      "fixes": []
+    }
+  },
+  "cases": [
+    {"name": "side-by-side tables, flat photo", "stub": "side-by-side"},
+    {"name": "one table, flat photo", "stub": "one-table"},
+    {"name": "photo saved sideways", "stub": "side-by-side", "photo": {"turn": 90}},
+    {"name": "photo saved upside down", "stub": "side-by-side", "photo": {"turn": 180}},
+    {"name": "tilted 2 degrees", "stub": "side-by-side", "photo": {"tilt": 2}},
+    {"name": "tilted the other way, sideways", "stub": "side-by-side", "photo": {"turn": 270, "tilt": -1.5}},
+    {"name": "curled paper", "stub": "side-by-side", "photo": {"curl": 22}},
+    {"name": "phone held at an angle (rows fan out)", "stub": "side-by-side", "photo": {"fan": 22}},
+    {"name": "one table, tilted and curled", "stub": "one-table", "photo": {"tilt": 1.5, "curl": 15}},
+    {"name": "two overlapping photos of one stub", "stub": "side-by-side", "photo": {"pages": [[1, 20], [14, 40]]}},
+    {"name": "year-to-date net slid up onto the CURRENT row", "stub": "side-by-side", "photo": {"slide": [["23,243.98", -1]], "misread": []}},
+    {"name": "CURRENT label cut off at the photo's edge", "stub": "side-by-side", "photo": {"drop": ["CURRENT"]}},
+    {"name": "one digit misread in a deduction (12.50 read as 12.80)", "stub": "side-by-side", "photo": {"misread": [["12.50", "12.80"]]}, "expect": {"fixes": [["Dental Plan", 12.8, 12.5]]}},
+    {"name": "one digit misread in a tax (24.94 read as 29.94)", "stub": "side-by-side", "photo": {"misread": [["24.94", "29.94"]]}, "expect": {"fixes": [["Medicare", 29.94, 24.94]]}},
+    {"name": "one digit misread by cents (3.98 read as 3.38)", "stub": "side-by-side", "photo": {"misread": [["3.98", "3.38"]]}, "expect": {"fixes": [["Vision Plan", 3.38, 3.98]]}, "gap": "87.25 to 87.85 would also add up and its YTD is within 1%, so the reader can't choose and only warns"},
+    {"name": "letters and commas misread inside amounts", "stub": "side-by-side", "photo": {"misread": [["141.20", "141,20"], ["58.30", "5B.30"], ["275.00", "27S.00"], ["30.0000", "30,0000"]]}},
+    {"name": "decimal point lost (2,346.08 read as 234608)", "stub": "side-by-side", "photo": {"misread": [["2,346.08", "234608"]]}},
+    {"name": "column headers misread", "stub": "side-by-side", "photo": {"misread": [["Pay Rate", "Pay Rato"], ["Tax Code", "Tax Codo"], ["Pay Type", "Pay Typo"], ["Deduction", "Doductlon"]]}},
+    {"name": "slash in the check date read as a 1", "stub": "side-by-side", "photo": {"misread": [["11/20/2026", "11120/2026"]]}},
+    {"name": "check date slid down onto the Period Start line", "stub": "side-by-side", "photo": {"slide": [["11/20/2026", 1]]}},
+    {"name": "check date's year misread as 2028", "stub": "side-by-side", "photo": {"misread": [["11/20/2026", "11/20/2028"]]}},
+    {"name": "week 1 and week 2 printed as two lines", "stub": "split-weeks"},
+    {"name": "sheet: lands on the lines you already saved, under your names", "stub": "side-by-side", "photo": {"turn": 90, "misread": [["WFH Stipend", "WTH Stipend"]]}, "saved": {"monthKey": "2026-11", "settings": {"notif": false, "dueDays": 3}, "monthly": [], "annual": [], "cash": [], "credit": [], "misc": [], "health": [], "transport": [], "jobs": [{"id": 900, "name": "Example Widget Co", "freq": "biweekly", "type": "ft", "rates": [], "earningTypes": [{"name": "Base", "rate": 20}, {"name": "OT 1", "rate": 30}, {"name": "Holiday", "rate": 20}, {"name": "Work From Home", "rate": 0}], "dedTypes": [{"name": "401k"}, {"name": "Medical"}, {"name": "Dental Plan"}, {"name": "Vision Plan"}], "taxTypes": [{"name": "Federal Income"}, {"name": "Social Security"}, {"name": "Medicare"}, {"name": "State Income"}], "ptoPlans": [], "stubs": []}]}, "sheet": {"earnings": [["Base", 20, 72, 1440, 31680], ["OT 1", 30, 4, 120, 1350], ["Holiday", 20, 8, 160, 640], ["Work From Home", 0, 0, 25, 550]], "taxes": [["Federal Income", 141.2, 3106.4], ["Social Security", 106.64, 2346.08], ["Medicare", 24.94, 548.68], ["State Income", 58.3, 1282.6]], "deductions": [["401k", 87.25, 1919.5], ["Medical", 64.1, 1410.2], ["Dental Plan", 12.5, 275], ["Vision Plan", 3.98, 87.56]], "checks": [["Gross", 1745, 1745, true], ["Taxes", 331.08, 331.08, true], ["Deductions", 167.83, 167.83, true], ["Net pay", 1246.09, 1246.09, true]], "added": []}},
+    {"name": "sheet: week 1 and week 2 are added into one line", "stub": "split-weeks", "saved": {"monthKey": "2026-11", "settings": {"notif": false, "dueDays": 3}, "monthly": [], "annual": [], "cash": [], "credit": [], "misc": [], "health": [], "transport": [], "jobs": [{"id": 900, "name": "Example Widget Co", "freq": "biweekly", "type": "ft", "rates": [], "earningTypes": [{"name": "Regular Pay", "rate": 20}, {"name": "Overtime", "rate": 30}], "dedTypes": [], "taxTypes": [{"name": "Federal Income"}, {"name": "Social Security"}, {"name": "Medicare"}], "ptoPlans": [], "stubs": []}]}, "sheet": {"earnings": [["Regular Pay", 20, 76, 1520, 32480], ["Overtime", 30, 2, 60, 1290]], "checks": [["Gross", 1580, 1580, true], ["Taxes", 240.87, 240.87, true], ["Deductions", 0, 0, true], ["Net pay", 1339.13, 1339.13, true]], "added": []}},
+    {"name": "sheet: two weeks with the same hours still count twice", "stub": "split-weeks", "photo": {"misread": [["36.00", "40.00"], ["720.00", "800.00"], ["78.00", "82.00"]]}, "saved": {"monthKey": "2026-11", "settings": {"notif": false, "dueDays": 3}, "monthly": [], "annual": [], "cash": [], "credit": [], "misc": [], "health": [], "transport": [], "jobs": [{"id": 900, "name": "Example Widget Co", "freq": "biweekly", "type": "ft", "rates": [], "earningTypes": [{"name": "Regular Pay", "rate": 20}, {"name": "Overtime", "rate": 30}], "dedTypes": [], "taxTypes": [{"name": "Federal Income"}, {"name": "Social Security"}, {"name": "Medicare"}], "ptoPlans": [], "stubs": []}]}, "sheet": {"earnings": [["Regular Pay", 20, 80, 1600, 32480], ["Overtime", 30, 2, 60, 1290]]}, "gap": "two lines with the same name, hours and amount are taken for one line photographed twice, so one week is dropped"},
+    {"name": "sheet: a figure it can't fix is flagged against the printed total", "stub": "side-by-side", "photo": {"misread": [["64.10", "84.70"]]}, "saved": {"monthKey": "2026-11", "settings": {"notif": false, "dueDays": 3}, "monthly": [], "annual": [], "cash": [], "credit": [], "misc": [], "health": [], "transport": [], "jobs": [{"id": 900, "name": "Example Widget Co", "freq": "biweekly", "type": "ft", "rates": [], "earningTypes": [{"name": "Regular Pay", "rate": 20}], "dedTypes": [], "taxTypes": [], "ptoPlans": [], "stubs": []}]}, "sheet": {"checks": [["Gross", 1745, 1745, true], ["Taxes", 331.08, 331.08, true], ["Deductions", 188.43, 167.83, false], ["Net pay", 1225.49, 1246.09, false]]}}
+  ]
+}

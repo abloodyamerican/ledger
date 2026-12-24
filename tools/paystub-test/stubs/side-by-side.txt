@@ -1,0 +1,31 @@
+EXAMPLE WIDGET CO                                                        Check Date      11/20/2026
+100 Sample Street                                                        Period Start    11/01/2026
+Sampletown, ZZ 00000                                                     Period End      11/14/2026
+Pat Example
+
+                    EARNINGS                                                        TAXES
+Pay Type            Pay Rate      Hours      Current          YTD        Tax Code             Current          YTD
+Regular Pay          20.0000      72.00     1,440.00    31,680.00        Federal Income        141.20     3,106.40
+Overtime             30.0000       4.00       120.00     1,350.00        Social Security       106.64     2,346.08
+Holiday Pay          20.0000       8.00       160.00       640.00        Medicare               24.94       548.68
+WFH Stipend           0.0000       0.00        25.00       550.00        State Income           58.30     1,282.60
+Total                             84.00     1,745.00    34,220.00        Total                 331.08     7,283.76
+
+                    DEDUCTIONS                                EMPLOYER AMOUNTS             NET PAY DISTRIBUTION
+Deduction                    Current          YTD          Current          YTD        Account Number         Amount
+401k Plan                      87.25     1,919.50            52.35     1,151.70        xxxx0000             1,246.09
+Medical Plan                   64.10     1,410.20           180.00     3,960.00
+Dental Plan                    12.50       275.00
+Vision Plan                     3.98        87.56
+Total                         167.83     3,692.26           232.35     5,111.70
+
+                    EMPLOYEE ACCRUALS
+Description          Accrued      Taken      Balance
+Vacation                3.08       8.00        41.50
+Sick                    1.54       0.00        22.25
+
+                 GROSS           TAXES            DEDS         NET PAY
+CURRENT       1,745.00          331.08          167.83        1,246.09
+YTD          34,220.00        7,283.76        3,692.26       23,243.98
+
+Deposit Amount: 1,246.09

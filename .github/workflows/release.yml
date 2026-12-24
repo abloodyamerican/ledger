@@ -1,0 +1,33 @@
+# The release command as a button, so it can be run from a phone:
+# Actions tab > Release Ledger > Run workflow, then type the branch to release.
+# It runs tools/release.mjs: merge, test, push master, wait for the Debug APK build, post the link.
+name: Release Ledger
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to release
+        required: true
+
+permissions:
+  contents: write   # push master
+  actions: write    # start the Debug APK build
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: Merge, test, push, build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+        run: node tools/release.mjs "$BRANCH"

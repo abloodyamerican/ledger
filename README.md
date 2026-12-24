@@ -34,12 +34,21 @@ The APK lands in `app/build/outputs/apk/debug/`.
 
 ## Tests
 
-The auto-update page script is tested against fake bank pages in `tools/bank-test` (Node + jsdom):
+```
+node tools/check.mjs
+```
 
-```
-node tools/bank-test/test-bankpage.js
-node tools/bank-test/test-ledger-page.js
-node tools/bank-test/test-budget-sync.js
-```
+runs every check: `ledger-blank.html` matches the app, the paystub reader (`tools/paystub-test`), the release script, and the page tests in `tools/bank-test`. Only the page tests need a package (`npm install jsdom`); without it they're skipped and listed as skipped. GitHub runs the same command before each build, and a failure stops the build.
 
 All test data is made up.
+
+## Release
+
+```
+node tools/release.mjs             # the branch you're on
+node tools/release.mjs --dry-run   # merge and test only, push nothing
+```
+
+It merges the branch with `master` in a temporary copy, runs the checks, pushes `master`, waits for the build and prints the download link. If anything fails, `master` stays as it was. Changes to Android code are test-built on their branch first.
+
+From a phone: **Actions > Release Ledger > Run workflow**, then type the branch name. A branch that changes files in `.github/workflows` has to be released with the command, because GitHub doesn't let the button do that.

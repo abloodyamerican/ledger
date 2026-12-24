@@ -13,6 +13,8 @@ node tools/bank-test/test-bankpage.js
 node tools/bank-test/test-ledger-page.js
 node tools/bank-test/test-autopay.js
 node tools/bank-test/test-plan-rebalance.js
+node tools/bank-test/test-card-payment.js
+node tools/bank-test/test-receipt-scan.js
 ```
 
 Never put a real login, bank page or balance in this folder: the repo is public.

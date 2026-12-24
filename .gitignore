@@ -13,3 +13,6 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# real paystub text for a quick local look; never commit it
+/tools/paystub-test/private/
