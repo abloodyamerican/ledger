@@ -1133,6 +1133,61 @@ public class MainActivity extends Activity {
         try (OutputStream o = os) { o.write(bytes); }
     }
 
+    /**
+     * Why the snapshot files can't be reached: the app behind them (usually Google Drive) is
+     * turned off, missing or not answering, or the files themselves are gone. Changes nothing,
+     * so the saved location works again as soon as the app is back.
+     */
+    private SnapMessages.Holder snapHolder(Uri uri) {
+        String authority = uri == null ? null : uri.getAuthority();
+        if (authority == null) return SnapMessages.Holder.OK;
+        PackageManager pm = getPackageManager();
+        android.content.pm.ProviderInfo prov = null;
+        try { prov = pm.resolveContentProvider(authority, 0); } catch (Exception ignored) {}
+        if (prov == null) {
+            // the files' app isn't answering; find out if it's turned off or gone
+            String pkg = SnapMessages.isDrive(authority) ? SnapMessages.DRIVE_PACKAGE : null;
+            if (pkg == null) {
+                try {
+                    android.content.pm.ProviderInfo off = pm.resolveContentProvider(authority,
+                            PackageManager.MATCH_DISABLED_COMPONENTS);
+                    if (off != null) pkg = off.packageName;
+                } catch (Exception ignored) {}
+            }
+            if (pkg == null) return SnapMessages.Holder.MISSING;
+            try {
+                int st = pm.getApplicationEnabledSetting(pkg);   // throws if it isn't installed
+                if (st == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                        || st == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER
+                        || st == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED)
+                    return SnapMessages.Holder.OFF;
+            } catch (IllegalArgumentException notInstalled) {
+                return SnapMessages.Holder.MISSING;
+            } catch (Exception ignored) {}
+            try {
+                ApplicationInfo ai = pm.getApplicationInfo(pkg, PackageManager.MATCH_DISABLED_COMPONENTS
+                        | PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS);
+                if (!ai.enabled) return SnapMessages.Holder.OFF;
+                if (Build.VERSION.SDK_INT >= 35 && ai.isArchived) return SnapMessages.Holder.MISSING;
+                return SnapMessages.Holder.NOT_ANSWERING;
+            } catch (PackageManager.NameNotFoundException e) {
+                return SnapMessages.Holder.MISSING;
+            } catch (Exception e) {
+                return SnapMessages.Holder.NOT_ANSWERING;
+            }
+        }
+        // the app answers: are the files still there?
+        try (Cursor c = getContentResolver().query(uri,
+                new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c == null || !c.moveToFirst()) return SnapMessages.Holder.FILES_GONE;
+        } catch (SecurityException e) {
+            return SnapMessages.Holder.OK;
+        } catch (Exception e) {
+            return SnapMessages.Holder.FILES_GONE;
+        }
+        return SnapMessages.Holder.OK;
+    }
+
     private void snapStatus(boolean ok, String msg) {
         js("window.ledgerSnapshotStatus&&window.ledgerSnapshotStatus(" + ok + "," + JSONObject.quote(msg) + ")");
     }
@@ -1356,9 +1411,13 @@ public class MainActivity extends Activity {
                     overwrite(jsonUri, json);
                     snapStatus(true, "");
                 } catch (SecurityException e) {
-                    snapStatus(false, "Ledger lost access to the snapshot files. Choose where to save them again.");
+                    // a turned-off Drive can also surface this way, so check the app first
+                    SnapMessages.Holder h = snapHolder(mdUri);
+                    snapStatus(false, h == SnapMessages.Holder.OK || h == SnapMessages.Holder.FILES_GONE
+                            ? SnapMessages.accessLost() : SnapMessages.saveFailed(mdUri.getAuthority(), h));
                 } catch (Exception e) {
-                    snapStatus(false, "Couldn't update the snapshot: " + e.getMessage());
+                    // plain words, never the raw "No content provider: content://..." text
+                    snapStatus(false, SnapMessages.saveFailed(mdUri.getAuthority(), snapHolder(mdUri)));
                 }
             });
         }
