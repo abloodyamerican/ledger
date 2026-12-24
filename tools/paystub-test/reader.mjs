@@ -27,7 +27,7 @@ function theOne(cells, text) {
 }
 
 // how: { misread: [["3.98","3.38"]], slide: [["11/20/2026", 1]], drop: ["CURRENT"], pages: [[1,20],[15,40]],
-//        turn: 90, tilt: 1.5, curl: 20, fan: 15 }
+//        copy: true, turn: 90, tilt: 1.5, curl: 20, fan: 15 }
 export function photo(cells, how = {}) {
   cells = cells.map(c => ({ ...c }));
   for (const [from, to] of how.misread || []) {
@@ -38,6 +38,10 @@ export function photo(cells, how = {}) {
   }
   for (const [text, rows] of how.slide || []) theOne(cells, text).row += rows;
   for (const text of how.drop || []) cells.splice(cells.indexOf(theOne(cells, text)), 1);
+  if (how.copy) { // the whole stub printed again lower on the same page
+    const down = Math.max(...cells.map(c => c.row)) + 3;
+    cells.push(...cells.map(c => ({ ...c, row: c.row + down })));
+  }
 
   const pages = how.pages || [[1, Infinity]];
   const rad = ((how.turn || 0) + (how.tilt || 0)) * Math.PI / 180;
@@ -95,6 +99,17 @@ export function openLedger({ saved = null, today = "2026-11-25" } = {}) {
     read(boxes) {
       w.__boxes = JSON.stringify(boxes);
       return tidy(plain(run("(()=>{ const g=scanGrid(JSON.parse(__boxes)), r=g.map(x=>x.text); return {rows:r,stub:parseStub(r,g)}; })()")));
+    },
+    // the same photo again with one amount read differently. The rows are only worked out once, so it's quick.
+    rereader(boxes) {
+      w.__boxes = JSON.stringify(boxes);
+      run("globalThis.__grid=JSON.stringify(scanGrid(JSON.parse(__boxes)))");
+      return (from, to) => {
+        w.__swap = [from, to];
+        return tidy(plain(run(`(()=>{ const g=JSON.parse(__grid), [a,b]=__swap;
+          g.forEach(r=>{ r.text=r.text.split(a).join(b); r.toks.forEach(t=>{ if(t.t===a) t.t=b; }); });
+          const r=g.map(x=>x.text); return {rows:r,stub:parseStub(r,g)}; })()`)));
+      };
     },
     scan(jobId, boxes) { // the whole trip: pick the job, take the photo, fill in the paystub sheet
       w.__boxes = JSON.stringify(boxes);

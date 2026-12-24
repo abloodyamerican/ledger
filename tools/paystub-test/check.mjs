@@ -1,6 +1,7 @@
 // Checks the paystub reader in seconds, with no phone and no APK. Everything here is made up.
 //   node tools/paystub-test/check.mjs                 run every case
 //   node tools/paystub-test/check.mjs tilt            run only the cases with "tilt" in the name
+//   node tools/paystub-test/check.mjs sweep           misread every digit once, see that no fix is ever wrong
 //   node tools/paystub-test/check.mjs --read FILE     show what the reader makes of a stub drawn as text
 import fs from "node:fs";
 import path from "node:path";
@@ -19,6 +20,7 @@ if (args[0] === "--read") {
 
 const stub = name => layout(fs.readFileSync(path.join(HERE, "stubs", name + ".txt"), "utf8"));
 const { expected, cases } = JSON.parse(fs.readFileSync(path.join(HERE, "cases.json"), "utf8"));
+if (args[0] === "sweep") { let ok = sweep(); process.exit(ok ? 0 : 1); }
 const picked = cases.filter(c => !args[0] || c.name.toLowerCase().includes(args[0].toLowerCase()));
 if (!picked.length) { console.error(`No case has "${args[0]}" in its name.`); process.exit(2); }
 
@@ -38,8 +40,36 @@ for (const c of picked) {
   if (problems.length) failed++;
   console.log((problems.length ? "FAIL  " : "ok    ") + c.name + problems.map(p => "\n        " + p).join(""));
 }
+if (!args[0] && !sweep()) failed++;
 console.log(`\n${picked.length - failed - gaps} of ${picked.length} paystub cases passed` + (gaps ? `, ${gaps} known gap${gaps > 1 ? "s" : ""}` : "") + (failed ? `, ${failed} FAILED` : ""));
 process.exit(failed ? 1 : 0);
+
+// Misread every digit of every current amount, one at a time, as every other digit. Each time the reader has to
+// get the right amount back or leave the section visibly off its printed total. A wrong "fix" is never fine.
+function sweep() {
+  const app = openLedger(), parts = [["earnings", 3, "gross"], ["taxes", 1, "tax"], ["deductions", 1, "ded"]];
+  const lines = r => JSON.stringify(parts.map(([k, i]) => r[k].map(l => [l[0], l[i]])));
+  const cents = n => Math.round(n * 100), wrong = [];
+  let tried = 0, back = 0;
+  for (const name of Object.keys(expected)) {
+    const cells = stub(name), truth = app.read(photo(cells)).result, want = lines(truth), reread = app.rereader(photo(cells));
+    for (const [k, i, total] of parts) for (const line of truth[k]) {
+      const amount = line[i].toFixed(2).replace(/\B(?=(\d{3})+\.)/g, ",");
+      if (cells.filter(c => c.t.includes(amount)).length !== 1) continue; // printed more than once, so it can't be named
+      for (let p = 0; p < amount.length; p++) for (const d of "0123456789") {
+        if (!/\d/.test(amount[p]) || amount[p] === d || (p === 0 && d === "0")) continue;
+        const bad = amount.slice(0, p) + d + amount.slice(p + 1);
+        const r = reread(amount, bad).result;
+        tried++;
+        if (lines(r) === want) back++;
+        else if (r.fixes.length || cents(r[k].reduce((s, l) => s + l[i], 0)) === cents(r.totals[total])) wrong.push(`${name}: ${line[0]} ${amount} read as ${bad} gave ${JSON.stringify(r.fixes)}`);
+      }
+    }
+  }
+  console.log(`${wrong.length ? "FAIL  " : "ok    "}every one-digit misread: ${tried} tried, ${back} put right, ${tried - back - wrong.length} left for the total to flag, ${wrong.length} wrong`);
+  wrong.slice(0, 10).forEach(w => console.log("        " + w));
+  return !wrong.length;
+}
 
 function compare(got, want, problems) {
   for (const k of Object.keys(want)) {

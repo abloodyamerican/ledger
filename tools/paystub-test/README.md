@@ -1,10 +1,11 @@
 # Paystub reader tests
 
-Checks the paystub reader inside the real `ledger.html` in about a second, with no phone and no APK. It needs only Node.
+Checks the paystub reader inside the real `ledger.html` in about 10 seconds, with no phone and no APK. It needs only Node.
 
 ```
 node tools/paystub-test/check.mjs          # every case
 node tools/paystub-test/check.mjs tilt     # only cases with "tilt" in the name
+node tools/paystub-test/check.mjs sweep    # misread every digit once: a wrong "fix" fails
 node tools/paystub-test/check.mjs --read FILE   # show what the reader makes of a stub
 ```
 
@@ -19,6 +20,7 @@ node tools/paystub-test/check.mjs --read FILE   # show what the reader makes of 
 | `"slide": [["11/20/2026", 1]]` | a value slid down one row (`-1` is up) |
 | `"drop": ["CURRENT"]` | text cut off or missed |
 | `"pages": [[1,20],[14,40]]` | two photos, showing these rows |
+| `"copy": true` | the whole stub printed twice on one page |
 | `"turn": 90` | photo saved sideways |
 | `"tilt": 2`, `"curl": 22`, `"fan": 22` | crooked photo, curled paper, phone held at an angle |
 

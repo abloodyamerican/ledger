@@ -2573,7 +2573,7 @@ function scanUpright(lines){
       const P=(Array.isArray(l.pts)&&l.pts.length>=8)?l.pts:[l.x0,l.y0,l.x1,l.y0,l.x1,l.y1,l.x0,l.y1];
       const xs=[], ys=[];
       for(let i=0;i<8;i+=2){ xs.push(P[i]*c-P[i+1]*s); ys.push(P[i]*s+P[i+1]*c); }
-      return {t:l.t,x0:Math.min(...xs),x1:Math.max(...xs),y0:Math.min(...ys),y1:Math.max(...ys)};
+      return {t:l.t,pg:k,x0:Math.min(...xs),x1:Math.max(...xs),y0:Math.min(...ys),y1:Math.max(...ys)};
     });
     const flat=scanFlatten(conv); if(flat!==conv){ conv.length=0; flat.forEach(l=>conv.push(l)); }
     const mnx=Math.min(...conv.map(l=>l.x0)), mny=Math.min(...conv.map(l=>l.y0));
@@ -2608,7 +2608,7 @@ function scanGrid(lines){
       const n=Math.max(1,t.length), w=(it.x1-it.x0)/n, re=/\S+/g; let m;
       while((m=re.exec(t))) toks.push({t:m[0],x0:it.x0+m.index*w,x1:it.x0+(m.index+m[0].length)*w});
     });
-    return {text:s,toks,cy:r.cy};
+    return {text:s,toks,cy:r.cy,pg:+r.items[0].pg||0};
   });
 }
 function scanRows(lines){ return scanGrid(lines).map(r=>r.text); }
@@ -2880,12 +2880,16 @@ function sgClean(toks){
 function parseStubGrid(grid){
   const out={start:"",end:"",payDate:"",earnings:[],deductions:[],taxes:[],pto:[],totals:{},seen:{},multi:false};
   let titles=[], band=null, summ=null;
-  const seenKey=new Set();
-  const push=(arr,key,o,fill)=>{   // the same row read twice (overlapping photos) is kept once
-    if(seenKey.has(key)){ const h=arr.find(x=>x._k===key); if(h) fill.forEach(f=>{ if(h[f]==null&&o[f]!=null) h[f]=o[f]; }); return; }
-    seenKey.add(key); o._k=key; arr.push(o);
+  // The same row in two overlapping photos is one line. Twice in one photo is two lines: week 1 and week 2 with
+  // the same hours. So the 2nd one in this photo is matched with the 2nd one already found, not with the 1st.
+  const found={}, inPhoto={}; let pg=0;
+  const push=(arr,key,o,fill)=>{
+    const f=found[key]=found[key]||[], n=inPhoto[pg+"|"+key]=(inPhoto[pg+"|"+key]||0)+1, h=f[n-1];
+    if(h){ fill.forEach(k=>{ if(h[k]==null&&o[k]!=null) h[k]=o[k]; }); return; }
+    o._nth=n; o._same=f; f.push(o); arr.push(o);
   };
   grid.forEach(row=>{
+    pg=row.pg||0;
     const toks=sgClean(row.toks||[]);
     if(!toks.length) return;
     const words=toks.map(t=>sgWord(t.t));
@@ -2984,7 +2988,7 @@ function parseStubGrid(grid){
       });
       if(isTotal){
         const k=s.kind==="earnings"?"gross":s.kind==="taxes"?"tax":s.kind==="deductions"?"ded":null;
-        if(k&&v.cur!=null&&out.totals[k]==null) out.totals[k]=[v.cur];
+        if(k&&v.cur!=null&&out.totals[k]==null) out.totals[k]=v.ytd!=null?[v.cur,v.ytd]:[v.cur];
         return;
       }
       if(!name||!numToks.some(t=>/[.,]\d/.test(t.t))) return;
@@ -3011,7 +3015,6 @@ function parseStubGrid(grid){
     const m=/(deposit amount|total net pay|net pay|net check)\s*:?\s*\$?\s*([\d,]+\.\d\d)/i.exec(r.text);
     if(m) out.totals.net=[scanNum(m[2])];
   });
-  [out.earnings,out.deductions,out.taxes,out.pto].forEach(a=>a.forEach(o=>delete o._k));
   return out;
 }
 // OCR slips in dates and labels: "Datè" (accent), "11121/2026" (the slash read as a 1)
@@ -3037,7 +3040,28 @@ function parseStub(rows,grid){
   }
   scanFixPayDate(p,rows);
   scanFixNet(p,rows);
+  scanFixRepeats(p);
   scanFixDigits(p);
+  return p;
+}
+const SCAN_SECTIONS=[["earnings","cur","ytd","gross"],["taxes","cur","ytd","tax"],["deductions","eeCur","eeYtd","ded"]];
+function scanCents(n){ return Math.round(n*100); }
+function scanSumCents(arr,f){ return arr.reduce((s,o)=>s+scanCents(o[f]||0),0); }
+// A line found twice in one photo: two equal weeks, or a page that prints the whole stub twice (your copy and theirs).
+// The printed total settles it. Without a total that fits either way, a repeated pay line counts as a second week,
+// and a repeated tax, deduction or time-off line as a second copy.
+function scanFixRepeats(p){
+  const first=arr=>arr.filter(o=>!(o._nth>1)), twice=arr=>arr.length&&arr.every(o=>o._same&&o._same.length%2===0);
+  const half=arr=>arr.filter(o=>o._nth<=o._same.length/2);      // one copy of a stub printed twice, equal weeks kept
+  const copy=twice(p.taxes);
+  SCAN_SECTIONS.forEach(([k,f,,tk])=>{
+    const arr=p[k]; if(first(arr).length===arr.length) return;
+    const tries=[arr,...(twice(arr)?[half(arr)]:[]),first(arr)], tot=p.totals[tk];
+    const fit=tot&&tries.find(a=>scanSumCents(a,f)===scanCents(tot[0]));
+    p[k]=fit||(k!=="earnings"?first(arr):copy&&twice(arr)?half(arr):arr);
+  });
+  p.pto=first(p.pto);
+  [p.earnings,p.taxes,p.deductions,p.pto].forEach(a=>a.forEach(o=>{ delete o._nth; delete o._same; }));
   return p;
 }
 // Net pay = gross - taxes - deductions. When the net read from the totals block doesn't fit (the year-to-date
@@ -3056,26 +3080,36 @@ function scanFixNet(p,rows){
   else if(net==null&&cands.length) t.net=[cands[0]];
   return p;
 }
-// One digit misread ("3.38" for "3.98") leaves a section a little off its printed total. If exactly one line can be
-// fixed by changing one digit, and its year-to-date agrees, fix it and say so on the scan banner.
+// One digit misread ("3.38" for "3.98") leaves a section a little off its printed total. It's fixed only when one line
+// can be the culprit: changing one digit makes the section add up, and its year-to-date doesn't say otherwise. When two
+// lines could explain it, or the printed total itself looks misread, nothing is changed and the scan banner shows the gap.
 function scanFixDigits(p){
-  
-  const sec=[["earnings","cur","ytd","gross"],["taxes","cur","ytd","tax"],["deductions","eeCur","eeYtd","ded"]];
-  sec.forEach(([k,f,yf,tk])=>{
-    const arr=p[k], tot=p.totals[tk]&&p.totals[tk][0]; if(!arr||!arr.length||tot==null) return;
-    const sum=Math.round(arr.reduce((s,o)=>s+(o[f]||0),0)*100)/100, gap=Math.round((tot-sum)*100)/100;
-    if(Math.abs(gap)<=0.05||Math.abs(gap)>=100) return;
-    const oneDigit=(a,b)=>{ const x=a.toFixed(2), y=b.toFixed(2); if(x.length!==y.length) return false; let n=0; for(let i=0;i<x.length;i++) if(x[i]!==y[i]) n++; return n===1; };
+  const c=scanCents, tv=k=>p.totals[k]?c(p.totals[k][0]):null;
+  const oneDigit=(a,b)=>{ const x=(a/100).toFixed(2), y=(b/100).toFixed(2); if(x.length!==y.length) return false; let n=0; for(let i=0;i<x.length;i++) if(x[i]!==y[i]) n++; return n===1; };
+  SCAN_SECTIONS.forEach(([k,f,yf,tk])=>{
+    const arr=p[k], tot=tv(tk); if(!arr||!arr.length||tot==null) return;
+    const sum=scanSumCents(arr,f), gap=tot-sum;
+    if(!gap||Math.abs(gap)>=10000) return;
+    // gross - taxes - deductions = net works with what the lines add up to: the total is the misread one
+    const T={gross:tv("gross"),tax:tv("tax"),ded:tv("ded"),net:tv("net")}; T[tk]=sum;
+    if(T.gross!=null&&T.tax!=null&&T.ded!=null&&T.net!=null&&T.gross-T.tax-T.ded===T.net) return;
     // the usual year-to-date / current ratio (same number of paychecks so far on most lines)
-    const ratios=arr.filter(o=>o[f]>0&&o[yf]>0).map(o=>Math.round(o[yf]/o[f]*100)/100), cnt={};
-    ratios.forEach(r=>cnt[r]=(cnt[r]||0)+1);
-    const mode=+Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a])[0]||0;
-    let c=arr.filter(o=>(o[f]||0)>0&&o[f]+gap>0&&oneDigit(o[f],Math.round((o[f]+gap)*100)/100));
-    if(c.length>1&&mode) c=c.filter(o=>o[yf]>0&&Math.abs(o[yf]/(o[f]+gap)-mode)<=0.01*mode);
-    if(c.length!==1) return;
-    const o=c[0], from=o[f], to=Math.round((from+gap)*100)/100;
-    if(mode&&o[yf]>0&&Math.abs(o[yf]/to-mode)>0.01*mode&&Math.abs(o[yf]/from-mode)<=0.01*mode) return; // the old figure fit its YTD better
-    o[f]=to; (p.fixes=p.fixes||[]).push({name:o.name,from,to});
+    const cnt={};
+    arr.filter(o=>o[f]>0&&o[yf]>0).forEach(o=>{ const q=Math.round(o[yf]/o[f]*100)/100; cnt[q]=(cnt[q]||0)+1; });
+    const mode=+Object.keys(cnt).sort((x,y)=>cnt[y]-cnt[x])[0]||0, sure=cnt[mode]>1;
+    const off=(o,v)=>Math.abs(o[yf]-mode*v/100)/(mode*v/100);             // how far its year-to-date is from the usual ratio
+    const exact=(o,v)=>Math.abs(o[yf]-mode*v/100)<=0.005*v/100+0.011;     // fits it to the cent
+    const to=o=>c(o[f])+gap, has=o=>mode>0&&o[yf]>0;
+    let cand=arr.filter(o=>o[f]>0&&to(o)>0&&oneDigit(c(o[f]),to(o)));
+    // lines whose own year-to-date says the figure on the paper is the new one
+    const clear=o=>has(o)&&((exact(o,to(o))&&!exact(o,c(o[f])))||(off(o,to(o))<=0.01&&off(o,c(o[f]))>0.02));
+    // and lines it says were read right already
+    const right=o=>has(o)&&((exact(o,c(o[f]))&&!exact(o,to(o)))||(off(o,c(o[f]))<=0.01&&off(o,to(o))>0.01));
+    if(sure) cand=cand.filter(o=>!right(o));
+    if(cand.length>1) cand=sure?cand.filter(clear):[];
+    if(cand.length!==1) return;
+    const o=cand[0], from=o[f], now=to(o)/100;
+    o[f]=now; (p.fixes=p.fixes||[]).push({name:o.name,from,to:now});
   });
   return p;
 }
@@ -3361,8 +3395,15 @@ function scanApplyStub(rows,grid){
     const hrs=r2((h.hours||0)+(e.hours||0)), cur=r2((h.cur||0)+(e.cur||0));
     const rate=(h.rate&&e.rate&&Math.abs(h.rate-e.rate)>0.0006)?(hrs?Math.round(cur/hrs*10000)/10000:h.rate):(h.rate||e.rate);
     h.hours=hrs; h.cur=cur; h.rate=rate; delete h.pair;
-    if(e.ytd!=null) h.ytd=r2((h.ytd||0)+e.ytd);
+    if(e.ytd!=null){ h._ys=h._ys||(h.ytd!=null?[h.ytd]:[]); h._ys.push(e.ytd); h.ytd=r2((h.ytd||0)+e.ytd); }
   });
+  // both weeks can print the same running year-to-date. Then it counts once, unless the stub's own total says to add them.
+  const again=merged.filter(h=>h._ys&&h._ys.length>1&&h._ys.every(y=>y===h._ys[0]));
+  if(again.length){
+    const yt=p.totals.gross&&p.totals.gross[1], sumY=merged.reduce((s,h)=>s+(h.ytd||0),0);
+    if(!(yt>0&&Math.abs(sumY-yt)<0.005)) again.forEach(h=>{ h.ytd=h._ys[0]; });
+  }
+  merged.forEach(h=>delete h._ys);
   p.earnings=merged;
   const added=[];
   const take=(arr,key,name,it)=>pre.get(it)||null;
@@ -3413,7 +3454,7 @@ function scanApplyStub(rows,grid){
   });
   stAutofill();
   const s=stSum(), t=p.totals, checks=[];
-  const chk=(label,read,printed)=>{ if(printed==null) return; checks.push({label,read:r2(read),printed:r2(printed),ok:Math.abs(read-printed)<=0.05}); };
+  const chk=(label,read,printed)=>{ if(printed==null) return; checks.push({label,read:r2(read),printed:r2(printed),ok:Math.abs(read-printed)<0.005}); };   // stub lines add up to the cent, so any gap is a misread
   if(t.gross) chk("Gross",s.g,t.gross[0]);
   if(t.tax) chk("Taxes",s.tax,t.tax[0]);
   if(t.ded) chk("Deductions",s.eeDed,t.ded[0]);
