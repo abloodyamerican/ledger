@@ -157,6 +157,31 @@ check("totals: a paycheck with its stub in isn't estimated again", () => {
   near(open({ jobs: [job([stub("2026-12-11")])] }, "2026-12-24").get("calc().monthNetMin"), 2560, "last check plus the next");
 });
 
+check("totals: an archived job counts for what it paid this year, then stops", () => {
+  const old = { ...job([stub("2026-12-04")]), id: 2, name: "Old Co", archived: true }, now = job([stub("2026-12-11", { summary: { cur: {}, ytd: { net: 5000 } }, earnings: [{ name: "Regular", cur: 1600, ytd: 7000 }] })]);
+  const sums = "(()=>{const c=calc();return [c.ytdNetTot,c.ytdGrossTot,c.yearNetMin,c.yearNetMax,c.monthNetMin,c.monthGrossMin]})()";
+  const alone = open({ jobs: [now] }, "2026-12-12").get(sums), a = open({ jobs: [now, old] }, "2026-12-12"), both = a.get(sums);
+  [30000, 40000, 30000, 30000, 1280, 1600].forEach((x, i) => near(both[i] - alone[i], x, "sum " + i)); // real pay only, no checks to come
+  a.run("setTab('budget');setPayTab('est')"); assert(/Old Co[^<]*archived, earned in 2026/.test(a.html("app")));
+  a.run("openArchived()"); assert(a.html("sheetHost").includes("$30,000.00 take-home counts toward 2026, until Dec 31"));
+  assert.equal(a.get("soonestPayday().job.id"), 1, "no payday from a job you left");
+  // the plan for next month and a usual month leave the old job's pay out
+  a.run("openPlanNext();planUI.when='next'"); const next = a.get("planTotalsHTML()"); a.run("planUI.when='now'"); assert.notEqual(next, a.get("planTotalsHTML()"));
+  near(a.get("aiSnapshot().incomeLeanMonth"), alone[4]);
+  // new year: gone, with nothing to do by hand
+  const y = open({ jobs: [now, old] }, "2027-01-02"), y1 = open({ jobs: [now] }, "2027-01-02"); assert.deepEqual(y.get(sums), y1.get(sums)); assert.equal(y.get("calc().pastJobs.length"), 0);
+  y.run("openArchived()"); assert(y.html("sheetHost").includes("No 2027 stubs"));
+  // archiving moves a job from estimate to real pay, and unarchiving puts it back, never both
+  const b = open({ jobs: [now] }, "2026-12-12"); b.run("archiveJob(1,true)"); near(b.get("calc().yearNetMin"), 5000); b.run("archiveJob(1,false)"); near(b.get("calc().yearNetMin"), alone[2]);
+});
+check("totals: a last check entered after archiving counts", () => {
+  const a = open({ jobs: [{ ...job([stub("2026-12-04")]), archived: true }] }, "2026-12-20");
+  a.run(`S.jobs[0].stubs.unshift(${JSON.stringify(stub("2026-12-18", { summary: { cur: {}, ytd: { net: 31280 } } }))})`);
+  near(a.get("calc().ytdNetTot"), 31280); near(a.get("calc().monthNetMin"), 2560);
+  a.run("setTab('budget');setPayTab('est')"); assert(!a.html("app").includes("Add a job under the Jobs tab"));
+  a.run("openArchived();closeSheet();openStub(1)"); assert(a.html("sheetHost").includes("Example Co") || a.html("sheetHost").length > 500);
+});
+
 // ---------- safe till payday ----------
 const budgets = { cash: [{ id: 1, name: "Checking", amt: 1000, minKeep: 100 }, { id: 2, name: "Trip Fund", amt: 500 }, { id: 3, name: "Savings", amt: 900, savings: true }],
   misc: [{ id: 7, name: "Food", budget: 300, spent: 400 }, { id: 8, name: "Trips", budget: 0, spent: 0, sync: true, syncFrom: ["cash:2", "cash:1"] }], transport: [{ id: 9, name: "Gas", budget: 80, spent: 20 }] };

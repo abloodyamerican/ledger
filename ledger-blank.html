@@ -879,6 +879,25 @@ function paidFor(j,d){
   const e=new Date(d); e.setDate(e.getDate()-4); const from=ymd(e), to=ymd(d);
   return (j.stubs||[]).some(s=>s&&isDay(s.payDate)&&s.payDate>=from&&s.payDate<=to);
 }
+// What a job has really paid you this year and this month, from its stubs. Last year's stubs say
+// nothing about this year, so a job you've left stops counting by itself when a new year starts.
+function earnedSoFar(j,on){
+  const d=on||new Date(), yr=String(d.getFullYear()), key=ymd(d).slice(0,7);
+  const stubs=sortedStubs(j), recent=stubs.length?stubs[stubs.length-1]:null;
+  const thisYear=!!recent&&stubKey(recent).slice(0,4)===yr;
+  const paid=stubs.filter(s=>String(s.payDate||"").slice(0,7)===key);
+  return {
+    ytdNet:thisYear?(recent.summary?.ytd?.net||recent.net||0):0,
+    // full gross, before pretax deductions (the stub's summary line is taxable gross)
+    ytdGross:thisYear?(r2((recent.earnings||[]).reduce((s,e)=>s+(Number(e.ytd)||0),0))||recent.summary?.ytd?.gtw||recent.gross||0):0,
+    monthActualNet:paid.reduce((s,st)=>s+(st.net||0),0),
+    monthActualGross:paid.reduce((s,st)=>s+(st.gross||0),0),
+    paidCount:paid.length, stubCount:stubs.length};
+}
+// Archived jobs that paid you this year: real pay only, no estimate of checks to come.
+function pastJobsThisYear(){
+  return S.jobs.filter(j=>j.archived).map(j=>({job:j,...earnedSoFar(j)})).filter(x=>x.ytdNet||x.ytdGross);
+}
 // The paycheck you're waiting for. On payday itself, or once that check's stub is in, it's
 // the one after, so the bills it has to cover show up right away.
 function nextCheck(){
@@ -995,16 +1014,8 @@ function calc(){
     }
     const gMin=usingSchedule?schedGross:grossMin, gMax=usingSchedule?schedGross:grossMax;
     const nMin=usingSchedule?schedNet:netMin, nMax=usingSchedule?schedNet:netMax;
-    const stubs=sortedStubs(j);
-    const recent=stubs.length?stubs[stubs.length-1]:null;
-    // last year's stub says nothing about this year's total
-    const thisYear=!!recent&&stubKey(recent).slice(0,4)===String(yr);
-    const ytdNet=thisYear?(recent.summary?.ytd?.net||recent.net||0):0;
-    // full gross, before pretax deductions (the stub's summary line is taxable gross)
-    const ytdGross=thisYear?(r2((recent.earnings||[]).reduce((s,e)=>s+(Number(e.ytd)||0),0))||recent.summary?.ytd?.gtw||recent.gross||0):0;
+    const {ytdNet,ytdGross,monthActualNet,monthActualGross,paidCount,stubCount}=earnedSoFar(j,now2);
     const perMonth=per/12, perWeek=per/52;
-    // paychecks with pay date in the current month (actual) and how many periods remain this month
-    const paidThisMonth=stubs.filter(s=>{ if(!s.payDate) return false; const d=new Date(s.payDate+"T12:00"); return d.getFullYear()===yr&&d.getMonth()===mo; });
     // estimate remaining periods this month from pay frequency & next payday
     const daysInMonth=new Date(yr,mo+1,0).getDate();
     const periodDays=({weekly:7,biweekly:14,semimonthly:daysInMonth/2,monthly:daysInMonth})[j.freq]||14;
@@ -1012,12 +1023,13 @@ function calc(){
     const pd=j.payAnchor?nextPaydayFreq(j.payAnchor,j.freq,j.payDay2):nextPayday(S.payAnchor);
     if(pd){ const an=j.payAnchor||S.payAnchor, fq=j.payAnchor?j.freq:"biweekly"; let d=pd, g=0;
       while(d&&d.getFullYear()===yr&&d.getMonth()===mo&&g++<40){ if(!paidFor(j,d)) remainingPeriods++; d=paydayOnOrAfter(an,fq,j.payDay2,nextDay(d)); } }
-    else { const totalP=Math.round(per/12); remainingPeriods=Math.max(0,totalP-paidThisMonth.length); }
-    const monthActualNet=paidThisMonth.reduce((s,st)=>s+(st.net||0),0);
-    const monthActualGross=paidThisMonth.reduce((s,st)=>s+(st.gross||0),0);
+    else { const totalP=Math.round(per/12); remainingPeriods=Math.max(0,totalP-paidCount); }
     return {job:j,per,perMonth,perWeek,grossMin:gMin,grossMax:gMax,netMin:nMin,netMax:nMax,baseGrossMin:grossMin,baseGrossMax:grossMax,baseNetMin:netMin,baseNetMax:netMax,usingSchedule,hoursLabel,rateLabel,
-      monthActualNet,monthActualGross,remainingPeriods,ytdNet,ytdGross,stubCount:stubs.length};
+      monthActualNet,monthActualGross,remainingPeriods,ytdNet,ytdGross,stubCount};
   });
+  // jobs you've left still count for what they paid this year (nothing more is expected from them)
+  const pastJobs=pastJobsThisYear(), past=k=>pastJobs.reduce((s,j)=>s+j[k],0);
+  const pastMonthNet=c2(past("monthActualNet"));
   // fraction of the year still remaining (for year projection on top of YTD)
   const nowD=new Date();
   const yearStart=new Date(nowD.getFullYear(),0,1), yearEnd=new Date(nowD.getFullYear()+1,0,1);
@@ -1026,14 +1038,14 @@ function calc(){
   const weekMin=jobCalcs.reduce((s,j)=>s+j.netMin*j.perWeek,0);
   const weekMax=jobCalcs.reduce((s,j)=>s+j.netMax*j.perWeek,0);
   // This month NET = actual paid this month + (remaining periods × per-check estimate range)
-  const monthNetMin=jobCalcs.reduce((s,j)=>s+j.monthActualNet+j.netMin*j.remainingPeriods,0);
-  const monthNetMax=jobCalcs.reduce((s,j)=>s+j.monthActualNet+j.netMax*j.remainingPeriods,0);
-  const monthGrossMin=jobCalcs.reduce((s,j)=>s+j.monthActualGross+j.grossMin*j.remainingPeriods,0);
-  const monthGrossMax=jobCalcs.reduce((s,j)=>s+j.monthActualGross+j.grossMax*j.remainingPeriods,0);
-  const yearNetMin=jobCalcs.reduce((s,j)=>s+j.ytdNet+j.netMin*j.per*yearFracLeft,0);
-  const yearNetMax=jobCalcs.reduce((s,j)=>s+j.ytdNet+j.netMax*j.per*yearFracLeft,0);
-  const ytdGrossTot=jobCalcs.reduce((s,j)=>s+j.ytdGross,0);
-  const ytdNetTot=jobCalcs.reduce((s,j)=>s+j.ytdNet,0);
+  const monthNetMin=past("monthActualNet")+jobCalcs.reduce((s,j)=>s+j.monthActualNet+j.netMin*j.remainingPeriods,0);
+  const monthNetMax=past("monthActualNet")+jobCalcs.reduce((s,j)=>s+j.monthActualNet+j.netMax*j.remainingPeriods,0);
+  const monthGrossMin=past("monthActualGross")+jobCalcs.reduce((s,j)=>s+j.monthActualGross+j.grossMin*j.remainingPeriods,0);
+  const monthGrossMax=past("monthActualGross")+jobCalcs.reduce((s,j)=>s+j.monthActualGross+j.grossMax*j.remainingPeriods,0);
+  const yearNetMin=past("ytdNet")+jobCalcs.reduce((s,j)=>s+j.ytdNet+j.netMin*j.per*yearFracLeft,0);
+  const yearNetMax=past("ytdNet")+jobCalcs.reduce((s,j)=>s+j.ytdNet+j.netMax*j.per*yearFracLeft,0);
+  const ytdGrossTot=past("ytdGross")+jobCalcs.reduce((s,j)=>s+j.ytdGross,0);
+  const ytdNetTot=past("ytdNet")+jobCalcs.reduce((s,j)=>s+j.ytdNet,0);
   // ----- "month settled?" — every bill paid AND the last paycheck of the month is in -----
   const allBillsPaid=S.monthly.length>0 && S.monthly.every(b=>b.paid);
   // is there any remaining payday still inside the current calendar month?
@@ -1079,7 +1091,7 @@ function calc(){
   const netWorth=w.nw;
   const totalToSpend=spendCash-minKeepTotal;
   const afterBills=c2(totalToSpend-dueBeforeTotal-miscLeft-setAsideTotal);
-  return {eff,mTotal,mLeft,mDebt,aTotal,aLeft,iTotal,cashTotal,savingsTotal,minKeepTotal,spendCash,ccDebt,ccLimit,miscBudget,miscSpent,miscLeft,payday,paydayInfo,daysToPay,until,dueList,dueBeforeTotal,setAside,setAsideTotal,lateTotal,aOpt,twice:w.twice,loanDebt:w.loan,dueThisMonth,dueLabel,monthSettled,jobCalcs,hasWeekly,weekMin,weekMax,monthNetMin,monthNetMax,monthGrossMin,monthGrossMax,yearNetMin,yearNetMax,ytdGrossTot,ytdNetTot,totalDebt,netWorth,totalToSpend,afterBills,yearSpendEst,ySpent,yRemain,monthlyGoing,monthlyPast};
+  return {eff,mTotal,mLeft,mDebt,aTotal,aLeft,iTotal,cashTotal,savingsTotal,minKeepTotal,spendCash,ccDebt,ccLimit,miscBudget,miscSpent,miscLeft,payday,paydayInfo,daysToPay,until,dueList,dueBeforeTotal,setAside,setAsideTotal,lateTotal,aOpt,twice:w.twice,loanDebt:w.loan,dueThisMonth,dueLabel,monthSettled,jobCalcs,pastJobs,pastMonthNet,hasWeekly,weekMin,weekMax,monthNetMin,monthNetMax,monthGrossMin,monthGrossMax,yearNetMin,yearNetMax,ytdGrossTot,ytdNetTot,totalDebt,netWorth,totalToSpend,afterBills,yearSpendEst,ySpent,yRemain,monthlyGoing,monthlyPast};
 }
 
 // ---------- notifications ----------
@@ -2799,10 +2811,10 @@ const INFO={
   yearspend:{t:"Estimated spending this year",b:"A projection of everything you'll spend this calendar year. Each remaining month uses your current monthly bills (budgeted-to-pay amounts) plus your Misc, Health, and Transportation budgets, plus any annual bills due that month. Months that Ledger has already closed use what you really spent and paid. Months before that are estimated the same way, but debt payments that didn't exist on January 1 are left out — so the backfill reflects starting the year with only the debts you marked as existing since January. The total re-projects at the end of each month as your budgets change."},
   basegross:{t:"Base Gross",b:"Gross pay at your regularly scheduled hours for this job — no overtime, extra shifts, bonuses, or prizes. If the job has more than one rate, this is a range from the lowest to the highest rate."},
   basenet:{t:"Base Net",b:"Base Gross minus your current deduction + tax rate (learned from your latest stub). This is your expected take-home for a normal period."},
-  netest:{t:"Net income estimate",b:"Take-home estimates. Ranges: minimum = lowest budget rate, maximum = highest. Overtime is excluded because it isn't guaranteed. \"Actual\" figures come from pay stubs you've entered, matched by pay date."},
-  grossest:{t:"Gross income",b:"Pay before deductions. Same range logic as net: minimum = lowest budget rate, maximum = highest, overtime excluded. YTD comes from your latest entered stub."},
+  netest:{t:"Net income estimate",b:"Take-home estimates. Ranges: minimum = lowest budget rate, maximum = highest. Overtime is excluded because it isn't guaranteed. An archived job shows what it paid you this year and drops off in January. \"Actual\" figures come from pay stubs you've entered, matched by pay date."},
+  grossest:{t:"Gross income",b:"Pay before deductions. Same range logic as net: minimum = lowest budget rate, maximum = highest, overtime excluded. YTD comes from your latest entered stub for each job, including jobs you archived this year."},
   thismonth:{t:"This month",b:"Paychecks already received this month (from entered stubs, by pay date) plus estimated take-home for the paychecks still coming this month. Updates automatically as you add more stubs."},
-  yeartotal:{t:"Year total",b:"Year-to-date take-home from your latest stub, plus estimated take-home for the rest of the year based on your pay frequency and rate range."},
+  yeartotal:{t:"Year total",b:"Year-to-date take-home from your latest stub for each job, plus estimated take-home for the rest of the year based on your pay frequency and rate range. A job you archived counts for what it paid you this year, with nothing added for later, and stops counting when a new year starts."},
   unalloc:{t:"Minimum Unallocated Funds",b:"Your minimum estimated monthly take-home minus your monthly budget (bills + misc). What's left over in the leanest case — money not already spoken for."},
   labelrates:{t:"Other pay labels",b:"Extra pay types like PTO or holiday — a label with a rate but no scheduled hours. These aren't part of your base estimate (that's just your regular hours). They're used when you log those hours on your schedule or enter them on a stub."},
   schedule:{t:"Schedule",b:"Enter hours as you work or as you're scheduled. Pick the matching pay label (Base, Shift 2, PTO, etc.) and enter hours — different rates on the same day are supported. Once a schedule exists, estimates use it instead of the min/max range. When you enter the actual pay stub, that becomes the source of truth instead."},
@@ -4332,7 +4344,7 @@ function planTotalsHTML(){
   u.rows.forEach(r=>{ const m=findCat(r.k,r.id); if(!m) return;
     cats+=r.s.sync?(Number(m.spent)||0):(r.on?Math.max(0,Number(r.amt)||0):(Number(m.budget)||0)); });
   cats=c2(cats);
-  const inc=c2(c.monthNetMin);
+  const inc=c2(c.monthNetMin-(u.when==="next"?c.pastMonthNet:0)); // a job you've left won't pay you next month
   if(!inc) return `<div class="hint">Spending budgets would total <b>${fmt(cats)}</b>. Add a job with rates to see this against your take-home.</div>`;
   const left=c2(inc-bills-cats);
   return `<div class="mono" style="font-size:12px;line-height:1.7">
@@ -4645,7 +4657,7 @@ function rebalanceKeep(){
 function analyzeBudget(){
   const c=calc();
   const monthBudget=c.mTotal+c.miscBudget;
-  const incMin=c.monthNetMin, incMax=c.monthNetMax;
+  const incMin=c2(c.monthNetMin-c.pastMonthNet), incMax=c2(c.monthNetMax-c.pastMonthNet); // a usual month: jobs you still have
   const recs=[];
   // income vs budget
   if(incMin>0){
@@ -4848,7 +4860,7 @@ function aiSnapshot(){
   const c=calc();
   const cat=a=>(a||[]).map(m=>({name:m.name,budget:m.budget||0,spent:m.spent||0}));
   return {
-    monthlyBills:c.mTotal, variableBudget:c.miscBudget, incomeLeanMonth:c.monthNetMin, incomeFullMonth:c.monthNetMax,
+    monthlyBills:c.mTotal, variableBudget:c.miscBudget, incomeLeanMonth:c2(c.monthNetMin-c.pastMonthNet), incomeFullMonth:c2(c.monthNetMax-c.pastMonthNet),
     savings:c.savingsTotal, totalDebt:c.totalDebt,
     cards:S.credit.map(x=>({name:x.name,balance:x.debt||0,apr:effectiveApr(x),limit:x.limit||0})),
     payoffOrder:payoffOrder().map(x=>x.name+(x.lock?" (on its own schedule, don't pay early)":"")),
@@ -6150,19 +6162,21 @@ function archiveJob(jid,flag){
   if(flag) openArchived(); else closeSheet();
 }
 function openArchived(){
-  const arch=S.jobs.filter(j=>j.archived);
+  const arch=S.jobs.filter(j=>j.archived), yr=new Date().getFullYear();
+  const counts=j=>{ const e=earnedSoFar(j); return e.ytdNet||e.ytdGross?`${fmt(e.ytdNet)} take-home counts toward ${yr}, until Dec 31`:`No ${yr} stubs, so it doesn't count toward ${yr}`; };
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="menu" style="padding:14px">
         <div style="font-weight:700;font-size:15px;margin-bottom:10px">Archived jobs</div>
         ${arch.length?arch.map(j=>`
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)">
-            <div><div class="name">${esc(j.name)}</div><div class="sub">${(j.stubs||[]).length} stub(s) kept</div></div>
-            <div style="display:flex;gap:6px">
+          <div style="padding:8px 0;border-bottom:1px solid var(--line)">
+            <div><div class="name">${esc(j.name)}</div><div class="sub">${(j.stubs||[]).length} stub(s) kept · ${counts(j)}</div></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+              <button class="btn ghost" style="width:auto;padding:6px 10px;font-size:12px" onclick="closeSheet();openStub(${j.id})">Enter last stub</button>
               <button class="btn ghost" style="width:auto;padding:6px 10px;font-size:12px;border-bottom:1px solid var(--line)" onclick="archiveJob(${j.id},false)">Unarchive</button>
               <button class="btn danger" style="width:auto;padding:6px 10px;font-size:12px" onclick="jeDelete(${j.id})">Delete</button>
             </div>
-          </div>`).join(""):'<div class="hint">No archived jobs. Archiving a job keeps its pay history in Pay stubs.</div>'}
+          </div>`).join(""):'<div class="hint">No archived jobs. When you leave a job, archive it: its pay history stays in Pay stubs, and what it paid you still counts until the year ends.</div>'}
         <div style="display:flex;justify-content:flex-end;margin-top:12px"><button class="btn ghost" style="width:auto" onclick="closeSheet()">Close</button></div>
       </div>
     </div>`;
@@ -6389,21 +6403,23 @@ function setPayTab(t){ payTab=t; render(true); }
 const rng=(a,b)=>Math.abs(a-b)<0.005?fmt(a):fmt(a)+" – "+fmt(b);
 const ii=key=>`<span style="cursor:pointer" onclick="infoPop('${key}')">ⓘ</span>`;
 function estimatesHTML(c){
-  if(!S.jobs.filter(j=>!j.archived).length)
+  if(!S.jobs.filter(j=>!j.archived).length&&!c.pastJobs.length)
     return `<div class="card"><div class="hint">Add a job under the Jobs tab, enter a paystub, and income estimates show here.</div></div>`;
   const perJob=c.jobCalcs.map(j=>
     krow(esc(j.job.name)+(j.job.title?` — ${esc(j.job.title)}`:"")+` (${FREQ[j.job.freq]?.label||j.job.freq}, ${j.job.type==="ft"?"full-time":"part-time"})`,
       rng(j.netMin,j.netMax))).join("");
+  const pastRows=k=>c.pastJobs.filter(j=>j[k]).map(j=>krow(esc(j.job.name)+(j.job.title?` — ${esc(j.job.title)}`:"")+` (archived, earned in ${new Date().getFullYear()})`,fmt(j[k]))).join("");
   const monthBudget=c.mTotal+c.miscBudget;
   const unalloc=c.monthNetMin-monthBudget;
   return `<div class="card">
     <div class="sec" style="margin-top:0">Net income estimate ${ii('netest')}</div>
-    ${perJob}
+    ${perJob}${pastRows("ytdNet")}
     ${c.hasWeekly?krow("Upcoming week",rng(c.weekMin,c.weekMax),"g",false,true):""}
     ${krow(`This month ${ii('thismonth')}`,rng(c.monthNetMin,c.monthNetMax),"g",true,!c.hasWeekly)}
     ${krow(`Year total ${ii('yeartotal')}`,rng(c.yearNetMin,c.yearNetMax),"g",true)}
     ${krow(`Minimum Unallocated Funds ${ii('unalloc')}`,fmt(unalloc),unalloc>=0?"g":"r",false,true)}
     <div class="sec" style="margin-top:14px">Gross income ${ii('grossest')}</div>
+    ${pastRows("ytdGross")}
     ${krow("This month",rng(c.monthGrossMin,c.monthGrossMax))}
     ${krow("Gross YTD total",fmt(c.ytdGrossTot),"b")}
   </div>`;
