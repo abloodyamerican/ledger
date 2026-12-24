@@ -1977,9 +1977,14 @@ function writeSnapshot(force){
 }
 // a change made just before leaving the app still gets written
 if(typeof document!=="undefined"&&document.addEventListener){
-  document.addEventListener("visibilitychange",()=>{ if(document.hidden&&snapTimer) writeSnapshot(false); });
+  document.addEventListener("visibilitychange",()=>{
+    if(document.hidden){ if(snapTimer) writeSnapshot(false); return; }
+    // back in Ledger after a failed save (e.g. Drive was turned back on): try again by itself
+    if(S&&snapMeta().err&&snapInfo().on) writeSnapshot(true);
+  });
 }
 window.ledgerSnapshotStatus=function(ok,msg){
+  if(ok&&snapMeta().err&&/^Budget snapshot:/.test(banner)){ banner="Budget snapshot saved again."; try{render(true);}catch(e){} }
   if(ok) setSnapMeta({at:Date.now(),key:snapPendingKey,err:""});
   else if(msg) setSnapMeta({err:msg});
   if(document.getElementById("snapSheet")) openSnapshot();
@@ -1997,6 +2002,9 @@ function snapAgo(ts){
   const m=Math.floor((Date.now()-ts)/60000);
   return m<1?"just now":m<60?m+" min ago":m<1440?Math.floor(m/60)+" hr ago":agoText(ts);
 }
+// errors saved by older builds could hold a raw file address; show plain words instead
+function snapErrText(err){ return /content:\/\//.test(err||"")?"The last save didn't work. Tap Update now to try again.":err; }
+const SNAP_NO_DRIVE="If Drive isn't in the list, the Drive app is turned off or missing. Turn it on in Settings › Apps › Drive first.";
 function openSnapshot(){
   const avail=hasSnapshot(), info=snapInfo(), meta=snapMeta();
   document.getElementById("sheetHost").innerHTML=`
@@ -2011,15 +2019,15 @@ function openSnapshot(){
           <div class="krow"><div class="kl">Markdown</div><div style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis">${esc(info.md||"ledger-budget.md")}</div></div>
           <div class="krow"><div class="kl">JSON</div><div style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis">${esc(info.json||"ledger-budget.json")}</div></div>
           <div class="krow"><div class="kl">Last updated</div><div style="font-size:12px;font-weight:600">${snapAgo(meta.at)}</div></div>
-          ${meta.err?`<div class="r" style="font-size:12px;font-weight:600;margin:8px 0">✗ ${esc(meta.err)}</div>`:""}
+          ${meta.err?`<div class="r" style="font-size:12px;font-weight:600;margin:8px 0">✗ ${esc(snapErrText(meta.err))}</div>`:""}
           <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
             <button class="btn" style="width:auto" onclick="writeSnapshot(true)">Update now</button>
             <button class="btn ghost" style="width:auto" onclick="window.Android.snapshotPick()">Change where…</button>
             <button class="btn ghost r" style="width:auto" onclick="snapshotOff()">Turn off</button>
           </div>
-          <div class="hint" style="margin-top:8px">Changing where makes new files. Delete the old ones in Drive so Obsidian and Hermes don't read a stale copy.</div>`:`
-          <div class="hint" style="margin-bottom:10px">Tap below, open <b>Drive</b> in the picker, go to your folder and tap Save. It asks twice, once for each file; the second time it's already in the same folder.</div>
-          ${meta.err?`<div class="r" style="font-size:12px;font-weight:600;margin-bottom:8px">${esc(meta.err)}</div>`:""}
+          <div class="hint" style="margin-top:8px">Changing where makes new files. Delete the old ones in Drive so Obsidian and Hermes don't read a stale copy.${meta.err?" "+SNAP_NO_DRIVE:""}</div>`:`
+          <div class="hint" style="margin-bottom:10px">Tap below, open <b>Drive</b> in the picker, go to your folder and tap Save. It asks twice, once for each file; the second time it's already in the same folder. ${SNAP_NO_DRIVE}</div>
+          ${meta.err?`<div class="r" style="font-size:12px;font-weight:600;margin-bottom:8px">${esc(snapErrText(meta.err))}</div>`:""}
           <button class="btn" onclick="setSnapMeta({err:''});window.Android.snapshotPick()">Choose where to save…</button>`}
         <div style="display:flex;justify-content:space-between;margin-top:14px"><button class="btn ghost" style="width:auto" onclick="openSettings()">← Back</button><button class="btn ghost" style="width:auto" onclick="closeSheet()">Close</button></div>
       </div>
