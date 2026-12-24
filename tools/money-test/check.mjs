@@ -439,5 +439,137 @@ check("recurring: follows an account moved to Investments, and survives a delete
   assert(open({}, "2026-12-12").get("Array.isArray(S.recur)"));
 });
 
+// ---------- paychecks marked as in ----------
+const co = (o = {}) => ({ ...job([stub("2026-12-11")]), ...o });
+const early = (o = {}, day = "2026-12-23") => open({ cash: [{ id: 1, name: "Checking", amt: 1400 }, { id: 2, name: "Pay App", amt: 200 }, { id: 3, name: "Rainy Day", amt: 50, savings: true }], invest: [{ id: 6, name: "App Stocks", amt: 10 }],
+  monthly: [{ id: 3, name: "Vet", amt: 90, due: 26 }, { id: 4, name: "Rent", amt: 700, due: 1, paid: true }], jobs: [co()], ...o }, day);
+const cashes = a => a.get("[...S.cash,...S.invest].map(x=>x.amt)");
+const sum = "(()=>{const c=calc(),x=extraCash(c);return {due:c.dueBeforeTotal,safe:c.afterBills,pay:ymd(c.payday),until:ymd(c.until),month:c.monthNetMin,gross:c.monthGrossMin,year:c.yearNetMin,checks:x.checks.length,income:x.income,cash:c.cashTotal}})()";
+check("payday: a check that's in early stops counting, and the next one keeps its date", () => {
+  const a = early(), was = a.get(sum);
+  assert.equal(was.pay, "2026-12-25"); assert.equal(was.checks, 1); near(was.income, 1280); near(was.month, 2560);
+  a.run("setTab('budget')"); assert(a.html("app").includes("My Dec 25 paycheck is in"));
+  a.run("openPayIn(1,'2026-12-25');savePayIn(true)"); const now = a.get(sum);
+  assert.equal(now.pay, "2027-01-08"); assert.equal(now.until, "2027-01-08"); assert.equal(now.checks, 0); near(now.income, 0);
+  near(now.cash, was.cash, "balances untouched"); near(now.due, 790, "bills up to Jan 8"); near(now.month, 2560, "still this month's pay"); near(now.gross, was.gross); near(now.year, was.year);
+  assert(a.html("app").includes("Dec 25 paycheck came early") && !a.html("app").includes("My Dec 25 paycheck is in") && a.html("app").includes("Jan 8"));
+  assert(!a.get("activeAlerts").some(x => /undefined|NaN/.test(x.body)));
+  a.run("doUndo()"); assert.deepEqual(a.get(sum), was);
+  a.run("doRedo();undoPayIn(1,'2026-12-25')"); assert.deepEqual(a.get(sum), was);
+});
+check("payday: the mark survives a restart, payday itself and the days after", () => {
+  const a = early(); a.run("openPayIn();savePayIn(true)");
+  for (const [day, pay] of [["2026-12-24", "2027-01-08"], ["2026-12-25", "2027-01-08"], ["2026-12-28", "2027-01-08"], ["2027-01-08", "2027-01-08"], ["2027-01-09", "2027-01-22"]]) {
+    const b = openLedger({ today: day, saved: a.saved() }); assert.equal(b.get(sum).pay, pay, day); if (day < "2027") near(b.get(sum).month, 2560, day);
+  }
+});
+check("payday: the stub that comes later isn't added to the balances again", () => {
+  const a = early({ jobs: [co({ depositTo: "1" })] }); a.run("openPayIn();savePayIn(true)"); const was = cashes(a), s = a.get(sum);
+  a.run("openStub(1);stField('payDate','2026-12-25');stDepositHTML()"); assert.equal(a.get("F.depositTo"), "");
+  a.run("F.earnings=[{name:'Regular',hours:80,rate:20,cur:1600,ytd:1600}];F.deductions=[];F.taxes=[{name:'Tax',cur:320,ytd:320}];saveStub()");
+  assert.equal(a.get("S.jobs[0].stubs.length"), 2); assert.deepEqual(cashes(a), was); assert.equal(a.get("S.jobs[0].depositTo"), "1", "still remembers the usual account");
+  near(a.get(sum).month, s.month, "the check counts once"); assert.equal(a.get(sum).pay, "2027-01-08");
+  // a stub for the check after it goes back to the usual account
+  a.run("openStub(1);stField('payDate','2026-12-25')"); a.run("stField('payDate','2027-01-08')"); assert.equal(a.get("F.depositTo"), "1");
+});
+check("payday: only this job's check, and nothing to mark when it's far off", () => {
+  const a = early({ jobs: [co(), { ...co(), id: 2, name: "Side Co", payAnchor: "2026-12-29" }] }); a.run("openPayIn(1,'2026-12-25');savePayIn(true)");
+  assert.equal(a.get(sum).pay, "2026-12-29"); assert.equal(a.get(sum).checks, 1); a.run("setTab('budget')"); assert(a.html("app").includes("My Dec 29 paycheck is in · Side Co"));
+  const b = early({}, "2026-12-14"); b.run("setTab('budget')"); assert(!b.html("app").includes("paycheck is in")); b.run("openPayIn()"); assert(b.alerts[0].includes("Dec 25")); assert.equal(b.get("(S.jobs[0].got||[]).length"), 0);
+});
+check("payday: adding it to one account, and undoing it", () => {
+  const a = early(); a.run("openPayIn();F.one='1';payAmt2('1250.55');savePayIn(false)"); near(a.get("S.cash[0].amt"), 2650.55); near(a.get(sum).month, 1280 + 1250.55, "the real amount"); assert.equal(a.get("S.jobs[0].depositTo"), "1");
+  a.run("undoPayIn(1,'2026-12-25')"); near(a.get("S.cash[0].amt"), 1400); assert.equal(a.get(sum).pay, "2026-12-25");
+  a.run("openPayIn();payAmt2('1250.55');savePayIn(false);S.cash[0].amt=2700;addLog({name:'Checking',action:'auto updated',delta:49.45,cat:'cash',ts:Date.now()+1000});persist()");
+  a.run("undoPayIn(1,'2026-12-25')"); near(a.get("S.cash[0].amt"), 2700, "a balance read since then is left alone");
+  const b = early(); b.run("openPayIn();F.one='1';savePayIn(false)"); assert(b.alerts[0].includes("take-home amount")); near(b.get("S.cash[0].amt"), 1400);
+});
+
+// ---------- splits ----------
+const work = { id: 90, from: "job:1", rows: [{ to: "cash:1", pct: 60 }], rest: "cash:2", since: "2026-12-01" }, app = { id: 91, from: "cash:2", rows: [{ to: "cash:3", pct: 12.5 }, { to: "invest:6", pct: 33.33 }], rest: "cash:2", since: "2026-12-01" };
+check("split: the parts always add up to the deposit", () => {
+  const a = early(); a.run(`S.splits=${JSON.stringify([work, app])}`);
+  let seed = 7; const rnd = n => (seed = seed * 16807 % 2147483647) % n;
+  for (let i = 0; i < 400; i++) {
+    const amt = rnd(500000) / 100, n = 2 + rnd(5), hs = []; let left = 10000; for (let k = 1; k < n; k++) { const h = rnd(left + 1); hs.push(h); left -= h; } hs.push(left);
+    const p = a.get(`splitCents(${amt},${JSON.stringify(hs.map((h, k) => ({ to: "x" + k, h })))})`);
+    assert.equal(p.reduce((s, x) => s + Math.round(x.amt * 100), 0), Math.round(amt * 100), amt + " " + hs);
+    p.forEach((x, k) => assert(Math.abs(x.amt * 100 - amt * hs[k] / 100) < 1.0001, "within a cent of its share"));
+  }
+  assert.deepEqual(a.get("splitCents(100,[{to:'a',h:3333},{to:'b',h:3333},{to:'c',h:3334}]).map(x=>x.amt)"), [33.33, 33.33, 33.34]);
+  assert.deepEqual(a.get("splitCents(0.01,[{to:'a',h:5000},{to:'b',h:5000}]).map(x=>x.amt)"), [0.01, 0]);
+});
+check("split: a paycheck goes to every account, both levels, once", () => {
+  const a = early({ splits: [work, app] }); a.run("openPayIn()"); assert(a.html("payRows") || a.html("sheetHost").includes("App Stocks"));
+  a.run("payAmt2('1000');savePayIn(false)");
+  // 600 to Checking; 400 to Pay App, of which 50 goes to Rainy Day and 133.32 to App Stocks
+  assert.deepEqual(cashes(a), [2000, 416.68, 100, 143.32]); assert.equal(a.get(sum).pay, "2027-01-08"); assert.equal(a.get("payAsks().length"), 0);
+  a.run("undoPayIn(1,'2026-12-25')"); assert.deepEqual(cashes(a), [1400, 200, 50, 10]);
+});
+check("split: parts can land on different days", () => {
+  const a = early({ splits: [work, app] }), was = a.get(sum); a.run("openPayIn();payAmt2('1000');F.st['cash:1']='wait';savePayIn(false)");
+  assert.deepEqual(cashes(a), [1400, 416.68, 100, 143.32]); const mid = a.get(sum); assert.equal(mid.pay, "2026-12-25", "still waiting for the rest"); assert.equal(mid.checks, 1); near(mid.income, 600); near(mid.month, 1280 + 1000);
+  a.run("setTab('budget')"); assert(a.html("app").includes("$600.00 of my Dec 25 check just came in") && a.html("app").includes("partly in"));
+  const b = openLedger({ today: "2026-12-25", saved: a.saved() }); assert(b.html("sheetHost").includes("Is the rest of this paycheck in?")); b.run("savePayIn(false)");
+  assert.deepEqual(cashes(b), [2000, 416.68, 100, 143.32]); assert.equal(b.get(sum).pay, "2027-01-08"); near(b.get(sum).month, 1280 + 1000); assert(was.checks === 1);
+  // first part marked without an amount: the total is asked for later, and the first part isn't added
+  const c = early({ splits: [work] }); c.run("openPayIn();F.st['cash:2']='in';F.st['cash:1']='wait';savePayIn(false)"); assert.deepEqual(cashes(c), [1400, 200, 50, 10]); near(c.get(sum).income, 768);
+  c.run("openPayIn();savePayIn(false)"); assert(c.alerts.some(x => x.includes("take-home"))); c.run("payAmt2('1000');savePayIn(false)"); assert.deepEqual(cashes(c), [2000, 200, 50, 10]);
+});
+check("split: a balance that already went up isn't added to again", () => {
+  const a = early({ splits: [work] }); a.run("window.ledgerBankResult({mode:'app',results:[{key:'cash:2',ok:true,amount:580}]})"); near(a.get("S.cash[1].amt"), 580);
+  a.run("openPayIn();payAmt2('1000')"); assert(a.html("payRows").includes("looks like it's already there")); a.run("savePayIn(false)"); assert.deepEqual(cashes(a).slice(0, 2), [2000, 580]);
+  // and a reading after Ledger added it sets the real number instead of adding
+  a.run("window.ledgerBankResult({mode:'site',results:[{key:'cash:1',ok:true,amount:1995}]})"); near(a.get("S.cash[0].amt"), 1995);
+});
+check("split: asks on payday, not before, and 'not yet' waits a day", () => {
+  const d = { splits: [work] }; assert(!early(d, "2026-12-24").html("sheetHost").includes("Is this paycheck in?"));
+  const a = early(d, "2026-12-25"); assert(a.html("sheetHost").includes("Is this paycheck in?")); a.run("payLater()"); assert.equal(a.html("sheetHost"), ""); assert.equal(a.get("payAsks().length"), 0);
+  const b = openLedger({ today: "2026-12-26", saved: a.saved() }); assert(b.html("sheetHost").includes("Is this paycheck in?")); b.run("savePayIn(true)"); assert.deepEqual(cashes(b), [1400, 200, 50, 10]); assert.equal(b.html("sheetHost"), "");
+  assert.equal(early({}, "2026-12-25").html("sheetHost"), "", "no split, no question");
+  assert.equal(early({ splits: [{ ...work, since: "2026-12-26" }] }, "2026-12-26").html("sheetHost"), "", "not for a check from before the split");
+  assert.equal(early({ splits: [work], jobs: [co({ stubs: [stub("2026-12-25"), stub("2026-12-11")] })] }, "2026-12-25").html("sheetHost"), "", "its stub is in");
+});
+check("split: percentages that don't work are refused, and leftovers go where you say", () => {
+  const a = early(), save = (rows, rest) => { a.alerts.length = 0; a.run(`openSplit('job:1');F.rows=${JSON.stringify(rows)};F.rest='${rest || ""}';renderSplit();saveSplit()`); return a.alerts[0] || ""; };
+  assert(save([{ to: "cash:1", pct: 60 }, { to: "cash:2", pct: 45 }]).includes("5% too much")); assert(save([{ to: "cash:1", pct: 60 }]).includes("other 40%")); assert(save([{ to: "cash:1", pct: 50 }, { to: "cash:1", pct: 50 }]).includes("twice"));
+  assert(save([{ to: "", pct: 50 }, { to: "cash:1", pct: 50 }]).includes("Pick an account")); assert(save([]).includes("Add an account")); assert.equal(a.get("S.splits.length"), 0);
+  assert.equal(save([{ to: "cash:1", pct: 33.33 }, { to: "cash:2", pct: 66.67 }]), ""); assert.deepEqual(a.get("splitRows('job:1').map(r=>r.h)"), [3333, 6667]);
+  a.run("openPayIn();openSplit('job:1');saveSplit()"); assert(a.html("sheetHost").includes("Have Ledger add it") || a.html("sheetHost").includes("have Ledger add it"), "back to the paycheck"); a.run("closeSheet()");
+  assert.equal(save([{ to: "cash:1", pct: 90 }], "cash:1"), ""); assert.deepEqual(a.get("splitRows('job:1')"), [{ to: "cash:1", h: 10000 }]); assert.equal(a.get("S.splits.length"), 1);
+  a.run("openSplit('cash:2');F.rows=[{to:'cash:2',pct:100}];saveSplit()"); assert(a.alerts.some(x => x.includes("nothing to split"))); a.run("openSplit('job:1');delSplit()"); assert.equal(a.get("S.splits.length"), 0);
+});
+check("split: a stub's net pay goes by percent, and editing or deleting it follows", () => {
+  const a = early({ splits: [work, app] }), fill = (tax, day) => `F.earnings=[{name:'Regular',hours:80,rate:20,cur:1600,ytd:1600}];F.deductions=[];F.taxes=[{name:'Tax',cur:${tax},ytd:${tax}}];saveStub()`;
+  a.run("openStub(1);stField('payDate','2026-12-23')"); assert.equal(a.get("F.depositTo"), "split"); a.run(fill(600)); assert.deepEqual(cashes(a), [2000, 416.68, 100, 143.32]); assert.equal(a.get(sum).pay, "2027-01-08");
+  const id = a.get("S.jobs[0].stubs[0].id"); a.run("S.splits[0].rows[0].pct=10;persist()"); a.run(`editStub(1,${id});${fill(600)}`); assert.deepEqual(cashes(a), [2000, 416.68, 100, 143.32], "same net, nothing moves");
+  a.run("S.splits[0].rows[0].pct=60;persist()"); a.run(`editStub(1,${id});${fill(500)}`); near(cashes(a).reduce((x, y) => x + y), 1660 + 1100); near(cashes(a)[0], 2060);
+  a.run(`delStub(1,${id})`); assert.deepEqual(cashes(a), [1400, 200, 50, 10]);
+});
+check("split: old stubs with one account still edit and delete", () => {
+  const old = { ...stub("2026-12-11"), id: 55, earnings: [{ name: "Regular", hours: 80, rate: 20, cur: 1600, ytd: 1600 }], deductions: [], taxes: [{ name: "Tax", cur: 320, ytd: 320 }], pto: [], summary: { cur: { net: 1280 }, ytd: {} }, deposited: { to: 1, amt: 1280 } };
+  const a = early({ jobs: [co({ stubs: [old], depositTo: "1" })] }); a.run("editStub(1,55);F.taxes[0].cur=420;saveStub()"); near(a.get("S.cash[0].amt"), 1300); assert.deepEqual(a.get("S.jobs[0].stubs[0].deposited"), { to: 1, amt: 1180 });
+  a.run("delStub(1,55)"); near(a.get("S.cash[0].amt"), 120);
+});
+check("split: forecasts put each part of a coming check in its own account", () => {
+  const a = early({ splits: [work, { ...app, rows: [{ to: "cash:3", pct: 50 }] }] }), x = a.get(sum); near(x.income, 1280 * 0.6 + 1280 * 0.4 / 2, "the savings share isn't spendable"); near(x.month, 2560, "but it's still income");
+  assert.deepEqual(a.get("accountAhead(S.cash[0]).events.filter(e=>e.name==='Example Co').map(e=>e.amt)"), [768, 768, 768]); assert.deepEqual(a.get("accountAhead(S.cash[1]).events.filter(e=>e.name==='Example Co').map(e=>e.amt)"), [256, 256, 256]);
+  a.run("extraInfo()"); assert(a.html("sheetHost").includes("Leaves out $256.00"));
+});
+check("split: add money can split, move money doesn't", () => {
+  const a = early({ splits: [app] }); a.run("addMoneyTo(2);F.amt=100;amSplit()"); assert(a.html("amSplit").includes("App Stocks")); a.run("saveAddMoney()"); assert.deepEqual(cashes(a), [1400, 254.17, 62.5, 43.33]);
+  a.run("addMoneyTo(2);F.amt=100;F.split=false;saveAddMoney()"); near(a.get("S.cash[1].amt"), 354.17); a.run("moveMoneyTo(1);F.to='cash:2';F.amt=10;saveMoveMoney()"); near(a.get("S.cash[1].amt"), 364.17); near(a.get("S.cash[2].amt"), 62.5);
+});
+check("split: a deleted or moved account is handled, never paid into", () => {
+  const a = early({ splits: [work, app] }); a.run("S.cash=S.cash.filter(x=>x.id!==1);persist()"); assert.equal(a.get("splitRows('job:1')"), null); a.run("setTab('accounts')"); assert(a.html("app").includes("is gone. Tap to fix"));
+  a.run("openPayIn();payAmt2('1000');savePayIn(false)"); assert(a.alerts.some(x => x.includes("Fix the split"))); a.run("savePayIn(true)"); assert.equal(a.get(sum).pay, "2027-01-08"); assert.deepEqual(cashes(a), [200, 50, 10]);
+  const b = early({ splits: [work, app] }); b.run("openEdit('cash',3);cashToInvest()"); assert.equal(b.get("S.splits[1].rows[0].to"), "invest:3"); b.run("openEdit('cash',2);cashToInvest()"); assert(b.alerts.some(x => x.includes("deposit split")));
+});
+check("split: every new sheet draws clean, and old data and backups load", () => {
+  const a = early({ splits: [work, app] }, "2026-12-24"), bad = /NaN|undefined|Invalid Date|\[object/;
+  for (const s of ["openPayIn()", "openSplit('job:1')", "openSplit('cash:2')", "openSplit('cash:1')", "pickSplit('cash')", "openJobEdit(1)", "openStub(1)", "openAddMenu()", "addMoneyTo(2)", "openPayIn();F.amt=1280;renderPayIn()", "setTab('accounts');closeSheet()", "setTab('budget')"]) { a.run("closeSheet();" + s); for (const id of ["sheetHost", "app"]) assert(!bad.test(a.html(id)), s); }
+  const b = early({ splits: [{ from: 5 }, "x", { id: 1, from: "job:1" }], jobs: [co({ got: "x" })] }); b.run("setTab('accounts');setTab('budget');openPayIn()"); assert.equal(b.get("S.splits.length"), 1); assert.deepEqual(b.get("S.jobs[0].got"), []);
+});
+
 console.log(failed ? `\n${failed} of ${ran} money checks FAILED` : `\n${ran} money checks passed`);
 process.exit(failed || !ran ? 1 : 0);

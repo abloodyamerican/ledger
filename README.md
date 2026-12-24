@@ -8,6 +8,8 @@ A personal finance tracker for Android. Your data stays on your phone. It's a si
 - **Debt payoff:** highest rate first by default, or cards over your usage target first, or smallest first. Add what extra you can pay and see the payoff month and total interest. "Don't pay early" keeps a debt on its own schedule.
 - **Extra this month:** what your cash can spare after bills, recurring deposits, budgets and set-aside money, shown on Debt and Investments.
 - **Recurring deposits:** scheduled moves to an account or investment. They come out of Safe till payday before they leave, and you're warned if they'd run the account too low.
+- **Paid early:** mark a paycheck as in (Budget tab) and it stops counting as still to come, while the next payday keeps its date. Parts can arrive on different days, and it can be undone.
+- **Paycheck splits:** set the percents your direct deposit uses, and how an account divides up its own share. One amount then updates every account, to the cent.
 - **Archived jobs:** still count for what they paid you this year, then drop off in January.
 - **Annual bills:** with a date, with no date, or optional with a separate total.
 - **Late bills:** a bill left unpaid when a month closes stays on the list until you say what happened to it.
