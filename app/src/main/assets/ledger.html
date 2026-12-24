@@ -142,6 +142,7 @@ const SEED = {
   payAnchor: "",
   jobs: [],
   expenseNames: [],
+  recur: [],
   misc: [],
   health: [],
   transport: [],
@@ -881,6 +882,25 @@ function paidFor(j,d){
   const e=new Date(d); e.setDate(e.getDate()-4); const from=ymd(e), to=ymd(d);
   return (j.stubs||[]).some(s=>s&&isDay(s.payDate)&&s.payDate>=from&&s.payDate<=to);
 }
+// What a job has really paid you this year and this month, from its stubs. Last year's stubs say
+// nothing about this year, so a job you've left stops counting by itself when a new year starts.
+function earnedSoFar(j,on){
+  const d=on||new Date(), yr=String(d.getFullYear()), key=ymd(d).slice(0,7);
+  const stubs=sortedStubs(j), recent=stubs.length?stubs[stubs.length-1]:null;
+  const thisYear=!!recent&&stubKey(recent).slice(0,4)===yr;
+  const paid=stubs.filter(s=>String(s.payDate||"").slice(0,7)===key);
+  return {
+    ytdNet:thisYear?(recent.summary?.ytd?.net||recent.net||0):0,
+    // full gross, before pretax deductions (the stub's summary line is taxable gross)
+    ytdGross:thisYear?(r2((recent.earnings||[]).reduce((s,e)=>s+(Number(e.ytd)||0),0))||recent.summary?.ytd?.gtw||recent.gross||0):0,
+    monthActualNet:paid.reduce((s,st)=>s+(st.net||0),0),
+    monthActualGross:paid.reduce((s,st)=>s+(st.gross||0),0),
+    paidCount:paid.length, stubCount:stubs.length};
+}
+// Archived jobs that paid you this year: real pay only, no estimate of checks to come.
+function pastJobsThisYear(){
+  return S.jobs.filter(j=>j.archived).map(j=>({job:j,...earnedSoFar(j)})).filter(x=>x.ytdNet||x.ytdGross);
+}
 // The paycheck you're waiting for. On payday itself, or once that check's stub is in, it's
 // the one after, so the bills it has to cover show up right away.
 function nextCheck(){
@@ -898,30 +918,236 @@ function nextCheck(){
 // they come first, and annual bills with a date. Optional bills aren't in here.
 function dueUntil(end){
   const out=[], cyc=cycleStart(0), day=d=>{ const x=new Date(d); x.setHours(0,0,0,0); return x; };
-  (S.late||[]).forEach(x=>out.push({name:x.name,when:isDay(x.due)?day(x.due+"T12:00"):null,amt:x.amt,late:true}));
+  (S.late||[]).forEach(x=>out.push({name:x.name,when:isDay(x.due)?day(x.due+"T12:00"):null,amt:x.amt,late:true,acct:(S.monthly.find(b=>b.id===x.bill)||{}).acct}));
   if(!end) return out;
   S.monthly.filter(b=>b.due>0).forEach(b=>{
-    if(!b.paid){ const w=day(billDueNow(b)); if(w<=end) out.push({name:b.name,auto:b.autopay,when:w,amt:billLeft(b),late:w<today0()}); }
+    if(!b.paid){ const w=day(billDueNow(b)); if(w<=end) out.push({name:b.name,auto:b.autopay,when:w,amt:billLeft(b),late:w<today0(),acct:b.acct}); }
     if(b.fromAnnual) return;
-    for(let k=1;k<=2;k++){ const w=day(billDateIn(b,new Date(cyc.getFullYear(),cyc.getMonth()+k,1))); if(w<=end) out.push({name:b.name,auto:b.autopay,when:w,amt:usualPay(b)}); }
+    for(let k=1;k<=2;k++){ const w=day(billDateIn(b,new Date(cyc.getFullYear(),cyc.getMonth()+k,1))); if(w<=end) out.push({name:b.name,auto:b.autopay,when:w,amt:usualPay(b),acct:b.acct}); }
   });
   const from=new Date(cyc.getFullYear(),cyc.getMonth(),1);
   S.annual.filter(b=>!b.paid&&!b.optional&&isDay(b.date)).forEach(b=>{
     const w=day(b.date+"T12:00"), mk=b.date.slice(0,7);
     if(w<from||w>end||b.noMirror===mk||S.monthly.some(m=>m.fromAnnual===b.id&&m.forMonth===mk)) return;
-    out.push({name:b.name,auto:b.autopay,when:w,amt:Number(b.amt)||0,annual:true});
+    out.push({name:b.name,auto:b.autopay,when:w,amt:Number(b.amt)||0,annual:true,acct:b.acct});
   });
   return out.sort((a,b)=>(a.when||0)-(b.when||0));
 }
+// Paychecks still to come by the end of the month (today's counts as in, like nextCheck), and
+// the first one after that, which is how far this month's money has to stretch.
+function checksLeft(c){
+  const t=today0(), end=new Date(t.getFullYear(),t.getMonth()+1,0), left=[]; let after=null;
+  const walk=(anchor,freq,day2,j,amt)=>{
+    let p=nextPaydayFreq(anchor,freq,day2), g=0;
+    while(p&&g++<12){
+      if(p>end){ if(!after||p<after) after=p; return; }
+      if(j&&dayDiff(p,t)>0&&!paidFor(j,p)) left.push({name:j.name,date:p,amt:c2(amt)});
+      p=paydayOnOrAfter(anchor,freq,day2,nextDay(p));
+    }
+  };
+  c.jobCalcs.filter(x=>x.job.payAnchor).forEach(x=>walk(x.job.payAnchor,x.job.freq,x.job.payDay2,x.job,x.netMin));
+  if(!after&&S.payAnchor) walk(S.payAnchor,"biweekly",0,null,0);
+  return {left:left.sort((a,b)=>a.date-b.date),after:after||end,end};
+}
+// What you could put toward debt or investments this month on top of every planned payment.
+// amt only uses cash you have now, and never more than the month can spare. month adds the
+// checks still to come (lowest estimate) and takes out every bill due before the next one after.
+function extraCash(c){
+  const ch=checksLeft(c), sum=l=>c2(l.reduce((s,x)=>s+(Number(x.amt)||0),0));
+  const loose=c2(S.monthly.filter(b=>!b.paid&&!(b.due>0)).reduce((s,b)=>s+billLeft(b),0)); // no due day, still owed
+  const base=c2(c.totalToSpend-c.miscLeft-c.setAsideTotal-loose);
+  const nowTo=c.until||ch.after, nowDue=sum(dueUntil(nowTo)), monthDue=sum(dueUntil(ch.after)), income=sum(ch.left);
+  const nowRec=sum(recurUntil(nowTo)), monthRec=sum(recurUntil(ch.after));
+  const now=c2(base-nowDue-nowRec), month=c2(base+income-monthDue-monthRec);
+  return {amt:Math.max(0,c2(Math.min(now,month))),now,month,income,checks:ch.left,nowTo,to:ch.after,end:ch.end,nowDue,monthDue,nowRec,monthRec,loose};
+}
+// ---------- recurring deposits: money you move on a schedule, to an account or an investment ----------
+// {id, from:"cash:1", to:"cash:2"|"invest:3"|"" (not in Ledger), amt, freq, date (first or next one),
+//  day2, off (paused), done (last date answered or skipped), later (don't ask again that day)}
+function recurAcct(ref){ const [k,id]=String(ref||"").split(":"); return (k==="cash"||k==="invest")&&(S[k]||[]).find(x=>String(x.id)===id)||null; }
+const recurToName=t=>{ const a=recurAcct(t.to); return a?a.name:"an account not in Ledger"; };
+// every date not answered yet, up to and including `to`
+function recurDates(t,to){
+  const out=[]; if(t.off||!isDay(t.date)||!(Number(t.amt)>0)||!recurAcct(t.from)) return out;
+  let d=paydayOnOrAfter(t.date,t.freq,t.day2,isDay(t.done)&&t.done>=t.date?nextDay(new Date(t.done+"T12:00")):new Date(t.date+"T12:00"));
+  while(d&&d<=to&&out.length<60){ out.push(d); d=paydayOnOrAfter(t.date,t.freq,t.day2,nextDay(d)); }
+  return out;
+}
+const recurNext=t=>{ const e=today0(); e.setFullYear(e.getFullYear()+2); return recurDates({...t,off:false},e)[0]||null; };
+const recurMonthly=t=>c2((Number(t.amt)||0)*(FREQ[t.freq]?.per||12)/12);
+// Does it take money out of what you can spend? Savings and set-aside accounts are already left
+// out of that, and moving between two everyday accounts changes nothing.
+function recurOut(t){
+  const f=recurAcct(t.from); if(!f||!String(t.from).startsWith("cash:")||f.savings||followsBudget(f)) return false;
+  const a=recurAcct(t.to); return !(a&&String(t.to).startsWith("cash:")&&!a.savings&&!followsBudget(a));
+}
+function recurUntil(end){
+  const out=[]; if(!end) return out;
+  S.recur.filter(recurOut).forEach(t=>recurDates(t,end).forEach(d=>out.push({id:t.id,name:recurToName(t),when:d,amt:c2(t.amt)})));
+  return out.sort((a,b)=>a.when-b.when);
+}
+const recurMonthTotal=()=>c2(S.recur.filter(t=>!t.off&&recurOut(t)).reduce((s,t)=>s+recurMonthly(t),0));
+// One account, day by day for the next month: bills it pays, paychecks it gets and recurring
+// deposits in and out. Money going out counts before money coming in on the same day.
+function accountAhead(a,list){
+  const t0=today0(), far=new Date(t0); far.setDate(far.getDate()+31); let end=far;
+  const jobs=S.jobs.filter(j=>!j.archived&&j.payAnchor), home=j=>String(j.depositTo||"");
+  // a paycheck that goes somewhere we don't know could land here, so stop before it
+  if(jobs.some(j=>!home(j)||!S.cash.some(x=>String(x.id)===home(j)))){ const n=nextCheck(); if(n&&n<=far){ end=new Date(n); end.setDate(end.getDate()-1); } }
+  const ref="cash:"+a.id, ev=[], put=(when,amt,name,rec)=>ev.push({when:when&&when>t0?when:t0,amt,name,rec});
+  dueUntil(end).filter(x=>x.acct===a.name).forEach(x=>put(x.when,-x.amt,x.name));
+  (list||S.recur).forEach(t=>{ const out=t.from===ref, inn=t.to===ref; if(out!==inn) recurDates(t,end).forEach(d=>put(d,out?-t.amt:t.amt,out?recurToName(t):"recurring deposit in",out)); });
+  jobs.filter(j=>home(j)===String(a.id)).forEach(j=>{ const net=jobNetMin(j); let d=nextPaydayFreq(j.payAnchor,j.freq,j.payDay2), g=0;
+    while(d&&d<=end&&g++<8){ if(d>t0&&!paidFor(j,d)) put(d,net,j.name); d=paydayOnOrAfter(j.payAnchor,j.freq,j.payDay2,nextDay(d)); } });
+  ev.sort((x,y)=>x.when-y.when||x.amt-y.amt);
+  const keep=Number(a.minKeep)||0; let bal=c2(a.amt), low=bal, on=t0, hit=null, rec=false;
+  ev.forEach(e=>{ bal=c2(bal+e.amt); rec=rec||!!e.rec; if(bal<low-0.004){ low=bal; on=e.when; } if(!hit&&rec&&bal<keep-0.004) hit={when:e.when,bal,name:e.name}; });
+  return {low,on,end,keep,hit,events:ev};
+}
+// lowest take-home for one check, the same figure the estimates use
+function jobNetMin(j){ const x=calc.jobs?calc.jobs.find(y=>y.job.id===j.id):null; return x?x.netMin:0; }
+// accounts a recurring deposit would push under their minimum (or under zero)
+function recurWarnings(list){
+  const l=list||S.recur;
+  return S.cash.filter(a=>l.some(t=>!t.off&&t.from==="cash:"+a.id)).map(a=>({a,...accountAhead(a,l)})).filter(x=>x.hit);
+}
+const recurWarnText=w=>`${w.a.name} would be at ${fmt(w.hit.bal)} on ${shortDay(w.hit.when)}${w.keep>0?`, under the ${fmt(w.keep)} you keep there`:""}`;
+// deposits whose day has come and that you haven't answered
+function recurPending(){
+  const t=today0(), k=ymd(t), out=[];
+  S.recur.filter(x=>x.later!==k).forEach(x=>recurDates(x,t).forEach(d=>out.push({id:x.id,d:ymd(d)})));
+  return out.sort((a,b)=>a.d<b.d?-1:a.d>b.d?1:0);
+}
+const recurShown=()=>{ const h=document.getElementById("sheetHost"); return !!h&&h.innerHTML.includes('id="recurAsk"'); };
+function openRecurAsk(){
+  const host=document.getElementById("sheetHost");
+  if(!recurShown()&&(!host||host.innerHTML.trim()||autoQGet())) return false;
+  const seen=new Set(), rows=recurPending().filter(x=>!seen.has(x.id)&&seen.add(x.id)); // oldest first, one per deposit
+  if(!rows.length){ if(recurShown()) closeSheet(); return false; }
+  host.innerHTML=`
+    <div class="overlay center">
+      <div class="menu" id="recurAsk" style="padding:16px;max-height:84vh;overflow-y:auto">
+        <div style="font-weight:700;font-size:15px;margin-bottom:6px">Did ${rows.length>1?"these deposits":"this deposit"} go through?</div>
+        ${rows.map(x=>{ const t=S.recur.find(y=>y.id===x.id), a=[x.id,x.d]; const b=(v,l,c)=>`<button class="${c}" onclick="recurAnswer(${a[0]},'${a[1]}','${v}')">${l}</button>`;
+          return `<div style="padding:10px 0;border-bottom:1px solid var(--line)">
+          <div style="display:flex;justify-content:space-between;gap:8px"><span style="font-weight:600;font-size:14px">${esc(recurToName(t))}</span><span class="mono" style="font-weight:600">${fmt(t.amt)}</span></div>
+          <div class="hint">${shortDay(new Date(x.d+"T12:00"))} · from ${esc(recurAcct(t.from).name)}</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">${b("move","Yes, update balances","cbtn on")}${b("yes","Yes, already updated","cbtn")}${b("no","It didn't happen","cbtn")}${b("later","Not sure yet","cbtn")}</div></div>`; }).join("")}
+        <div class="hint" style="margin-top:10px">Yes, update balances takes it out of one account and adds it to the other. Pick already updated if you or the balance reader changed them.</div>
+      </div>
+    </div>`;
+  return true;
+}
+function recurAnswer(id,d,ans){
+  const t=S.recur.find(x=>x.id===id); if(!t) return;
+  if(ans==="later") S.recur=S.recur.map(x=>x.id===id?{...x,later:ymd(today0())}:x);
+  else {
+    checkpoint();
+    if(ans==="move"){
+      const [k,tid]=String(t.to||"").split(":"), a=recurAcct(t.to);
+      cashAdj(recurAcct(t.from).id,-t.amt,"recurring deposit to "+recurToName(t));
+      if(a&&k==="cash") cashAdj(a.id,Number(t.amt),"recurring deposit in");
+      else if(a){ const nv=c2((Number(a.amt)||0)+Number(t.amt)); S.invest=S.invest.map(x=>String(x.id)===tid?{...x,amt:nv}:x); if(a.link) propagateLink(a.link,nv); addLog({name:a.name,action:"recurring deposit in",delta:c2(t.amt),cat:"invest"}); }
+    } else addLog({name:recurToName(t),action:ans==="yes"?"recurring deposit went through":"recurring deposit didn't happen",delta:0,cat:"cash"});
+    S.recur=S.recur.map(x=>x.id===id?{...x,done:d,later:""}:x);
+  }
+  persist(); checkAlerts(); render(true); openRecurAsk();
+}
+// the list on Investments and Accounts
+function recurHTML(){
+  const add=`<button class="btn ghost" style="width:100%;margin-top:8px" onclick="openRecur(null)">+ Recurring deposit</button>`;
+  if(!S.cash.length) return "";
+  if(!S.recur.length) return `<div class="card"><div class="sec" style="margin-top:0">Recurring deposits</div><div class="hint">Money you move on a schedule, like a weekly deposit to an investment. Ledger takes it out of Safe till payday and your extra before it leaves.</div>${add}</div>`;
+  const tot=recurMonthTotal(), warn=recurWarnings();
+  const rows=[...S.recur].map(t=>({t,n:recurNext(t)})).sort((a,b)=>(a.t.off?1:0)-(b.t.off?1:0)||(a.n||0)-(b.n||0)).map(({t,n})=>{ const f=recurAcct(t.from);
+    return `<div style="display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);cursor:pointer" onclick="openRecur(${t.id})">
+      <div style="min-width:0"><div class="name">${esc(recurToName(t))}</div><div class="sub">${f?`from ${esc(f.name)} · ${esc((FREQ[t.freq]||FREQ.monthly).label.toLowerCase())}`:'<span class="r">The account it came from is gone. Tap to pick another.</span>'}</div></div>
+      <div style="text-align:right"><div class="mono" style="font-weight:600">${fmt(t.amt)}</div><div class="sub">${t.off?"Paused":f&&n?(n<today0()?"since ":"next ")+shortDay(n):""}</div></div></div>`; }).join("");
+  return `<div class="card">
+    <div class="sec" style="margin-top:0">Recurring deposits</div>
+    ${warn.map(w=>`<div class="r" style="font-size:13px;margin-bottom:6px">⚠ ${esc(recurWarnText(w))}.</div>`).join("")}
+    ${rows}
+    ${tot>0?krow("Out of your spendable cash",`about ${fmt(tot)}/mo`,"a"):""}
+    ${add}</div>`;
+}
+function openRecur(id){
+  const t=id==null?null:S.recur.find(x=>x.id===id);
+  if(!S.cash.length){ alert("Add the bank account the money comes from first."); return; }
+  const pick=S.cash.find(a=>!a.savings&&S.jobs.some(j=>!j.archived&&String(j.depositTo||"")===String(a.id)))||S.cash.find(a=>!a.savings)||S.cash[0];
+  const n=t&&recurAcct(t.from)?recurNext(t):null, tm=today0(); tm.setDate(tm.getDate()+1);
+  editing={tab:"recur",id:t?t.id:null}; const from=t&&recurAcct(t.from)?t.from:"cash:"+pick.id;
+  F=t?{...t,from,date:n?ymd(n):t.date}:{from,to:S.invest.length?"invest:"+S.invest[0].id:(a=>a?"cash:"+a.id:"")(S.cash.find(a=>a!==pick)),amt:0,freq:"weekly",date:ymd(tm),day2:0,off:false,done:""};
+  F.was=F.date; renderRecur(); if(!t) amtFocus("rcAmt");
+}
+function renderRecur(){
+  const opt=(v,l,cur)=>`<option value="${v}" ${v===cur?"selected":""}>${esc(l)}</option>`;
+  const cash=cur=>S.cash.map(a=>opt("cash:"+a.id,a.name,cur)).join("");
+  document.getElementById("sheetHost").innerHTML=`
+    <div class="overlay center">
+      <div class="menu" style="padding:16px;max-height:84vh;overflow-y:auto">
+        <div style="font-weight:700;font-size:15px;margin-bottom:12px">Recurring deposit</div>
+        ${fld("Amount each time","rcAmt","number",F.amt||"",`oninput="recurSet('amt',this.value)" placeholder="0.00"`)}
+        <label class="fld" style="margin-top:10px"><span>From</span><select onchange="recurSet('from',this.value)">${cash(F.from)}</select></label>
+        <label class="fld" style="margin-top:10px"><span>To</span><select onchange="recurSet('to',this.value)">
+          ${S.invest.length?`<optgroup label="Investments">${S.invest.map(a=>opt("invest:"+a.id,a.name,F.to)).join("")}</optgroup>`:""}
+          <optgroup label="Bank accounts">${cash(F.to)}</optgroup>${opt("","An account not in Ledger",recurAcct(F.to)?F.to:"")}</select></label>
+        <label class="fld" style="margin-top:10px"><span>How often</span><select onchange="recurSet('freq',this.value);renderRecur()">${Object.keys(FREQ).map(k=>opt(k,FREQ[k].label,F.freq)).join("")}</select></label>
+        <div style="margin-top:10px">${fld("Next date","rcDate","date",F.date,`onchange="recurSet('date',this.value)"`)}</div>
+        ${F.freq==="semimonthly"?`<div style="margin-top:10px">${fld("Other day of the month (1 to 31)","rcDay2","number",F.day2||"",`oninput="recurSet('day2',this.value)" placeholder="Automatic"`)}</div>`:""}
+        <div class="hint" id="rcHint" style="margin-top:10px">${recurHint()}</div>
+        ${editing.id!=null?`<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+          <button class="btn ghost" style="width:auto" onclick="recurSkip()">Skip the next one</button>
+          <button class="btn ghost" style="width:auto" onclick="F.off=!F.off;saveRecur()">${F.off?"Resume":"Pause"}</button>
+          <button class="btn danger" style="width:auto" onclick="delRecur()">Delete</button></div>`:""}
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
+          <button class="btn ghost" style="width:auto" onclick="closeSheet()">Cancel</button>
+          <button class="btn" style="width:auto" onclick="saveRecur()">Save</button></div>
+      </div>
+    </div>`;
+}
+function recurSet(k,v){ F[k]=k==="amt"||k==="day2"?Math.max(0,parseFloat(v)||0):v; const el=document.getElementById("rcHint"); if(el) el.innerHTML=recurHint(); }
+// the deposit as it would be saved: a changed date starts the schedule over from there
+function recurDraft(){
+  const y=today0(); y.setDate(y.getDate()-1); const {was,...t}=F;
+  return {...t,id:editing.id??Date.now(),amt:c2(F.amt),day2:F.freq==="semimonthly"?Math.min(31,Math.round(F.day2||0)):0,later:"",...(editing.id==null||F.date!==was?{done:ymd(y)}:{date:S.recur.find(x=>x.id===editing.id).date,done:F.done||""})};
+}
+function recurHint(){
+  if(!(F.amt>0)) return "Later ones follow from the next date you pick. If you also track this as a monthly bill, keep only one of them.";
+  const t=recurDraft(), list=[...S.recur.filter(x=>x.id!==t.id),t], f=recurAcct(t.from), out=recurOut(t); calc();
+  const w=t.off||!String(t.from).startsWith("cash:")?null:{a:f,...accountAhead(f,list)};
+  return `About ${fmt(recurMonthly(t))} a month.${out?"":" It doesn't change what you can spend."}`+(w?(w.hit?` <span class="r">⚠ ${esc(recurWarnText(w))}.</span>`:` ${esc(f.name)} gets as low as ${fmt(w.low)} by ${shortDay(w.end)}, before everyday spending.`):"");
+}
+function saveRecur(){
+  if(!(F.amt>0)){ alert("Enter how much moves each time."); return; }
+  if(!isDay(F.date)){ alert("Pick the next date."); return; }
+  if(F.to===F.from){ alert("Pick two different accounts."); return; }
+  if(F.date!==F.was&&F.date<ymd(today0())){ alert("Pick today or a later date."); return; }
+  if(!recurAcct(F.to)) F.to="";
+  const t=recurDraft(); checkpoint();
+  S.recur=editing.id==null?[...S.recur,t]:S.recur.map(x=>x.id===t.id?t:x);
+  addLog({name:recurToName(t),action:editing.id==null?"recurring deposit added":t.off?"recurring deposit paused":"recurring deposit changed",delta:0,cat:"cash"});
+  persist(); closeSheet(); checkAlerts(); render(true);
+}
+function recurSkip(){
+  const t=S.recur.find(x=>x.id===editing.id), n=t&&recurNext(t); if(!n) return;
+  checkpoint(); S.recur=S.recur.map(x=>x.id===t.id?{...x,done:ymd(n),later:""}:x);
+  persist(); closeSheet(); checkAlerts(); render(true); undoToast(`Skipped ${shortDay(n)}`);
+}
+function delRecur(){
+  checkpoint(); S.recur=S.recur.filter(x=>x.id!==editing.id);
+  persist(); closeSheet(); checkAlerts(); render(true); undoToast("Deleted the recurring deposit");
+}
 // Money in an account a budget follows (its main one, not the backups) already has a job.
 // An account that also takes your paycheck or pays bills is your everyday one, so it's left in.
+const everydayAcct=a=>S.monthly.some(b=>b.acct===a.name)||S.jobs.some(j=>!j.archived&&String(j.depositTo||"")===String(a.id));
+const followsBudget=a=>!a.savings&&!everydayAcct(a)&&allCatsWithKey().some(({m})=>m.sync&&Array.isArray(m.syncFrom)&&String(m.syncFrom[0]||"")==="cash:"+a.id);
 function setAsideList(){
   const seen=new Set(), out=[];
   allCatsWithKey().forEach(({m})=>{
     const ref=m.sync&&Array.isArray(m.syncFrom)?String(m.syncFrom[0]||""):"";
     if(!ref.startsWith("cash:")||seen.has(ref)) return; seen.add(ref);
     const a=S.cash.find(x=>"cash:"+x.id===ref); if(!a||a.savings) return;
-    if(S.monthly.some(b=>b.acct===a.name)||S.jobs.some(j=>!j.archived&&String(j.depositTo||"")===String(a.id))) return;
+    if(everydayAcct(a)) return;
     const amt=c2((Number(a.amt)||0)-(Number(a.minKeep)||0));
     if(amt>0) out.push({name:a.name,cat:m.name,amt});
   });
@@ -997,16 +1223,8 @@ function calc(){
     }
     const gMin=usingSchedule?schedGross:grossMin, gMax=usingSchedule?schedGross:grossMax;
     const nMin=usingSchedule?schedNet:netMin, nMax=usingSchedule?schedNet:netMax;
-    const stubs=sortedStubs(j);
-    const recent=stubs.length?stubs[stubs.length-1]:null;
-    // last year's stub says nothing about this year's total
-    const thisYear=!!recent&&stubKey(recent).slice(0,4)===String(yr);
-    const ytdNet=thisYear?(recent.summary?.ytd?.net||recent.net||0):0;
-    // full gross, before pretax deductions (the stub's summary line is taxable gross)
-    const ytdGross=thisYear?(r2((recent.earnings||[]).reduce((s,e)=>s+(Number(e.ytd)||0),0))||recent.summary?.ytd?.gtw||recent.gross||0):0;
+    const {ytdNet,ytdGross,monthActualNet,monthActualGross,paidCount,stubCount}=earnedSoFar(j,now2);
     const perMonth=per/12, perWeek=per/52;
-    // paychecks with pay date in the current month (actual) and how many periods remain this month
-    const paidThisMonth=stubs.filter(s=>{ if(!s.payDate) return false; const d=new Date(s.payDate+"T12:00"); return d.getFullYear()===yr&&d.getMonth()===mo; });
     // estimate remaining periods this month from pay frequency & next payday
     const daysInMonth=new Date(yr,mo+1,0).getDate();
     const periodDays=({weekly:7,biweekly:14,semimonthly:daysInMonth/2,monthly:daysInMonth})[j.freq]||14;
@@ -1014,12 +1232,14 @@ function calc(){
     const pd=j.payAnchor?nextPaydayFreq(j.payAnchor,j.freq,j.payDay2):nextPayday(S.payAnchor);
     if(pd){ const an=j.payAnchor||S.payAnchor, fq=j.payAnchor?j.freq:"biweekly"; let d=pd, g=0;
       while(d&&d.getFullYear()===yr&&d.getMonth()===mo&&g++<40){ if(!paidFor(j,d)) remainingPeriods++; d=paydayOnOrAfter(an,fq,j.payDay2,nextDay(d)); } }
-    else { const totalP=Math.round(per/12); remainingPeriods=Math.max(0,totalP-paidThisMonth.length); }
-    const monthActualNet=paidThisMonth.reduce((s,st)=>s+(st.net||0),0);
-    const monthActualGross=paidThisMonth.reduce((s,st)=>s+(st.gross||0),0);
+    else { const totalP=Math.round(per/12); remainingPeriods=Math.max(0,totalP-paidCount); }
     return {job:j,per,perMonth,perWeek,grossMin:gMin,grossMax:gMax,netMin:nMin,netMax:nMax,baseGrossMin:grossMin,baseGrossMax:grossMax,baseNetMin:netMin,baseNetMax:netMax,usingSchedule,hoursLabel,rateLabel,
-      monthActualNet,monthActualGross,remainingPeriods,ytdNet,ytdGross,stubCount:stubs.length};
+      monthActualNet,monthActualGross,remainingPeriods,ytdNet,ytdGross,stubCount};
   });
+  calc.jobs=jobCalcs; // for accountAhead
+  // jobs you've left still count for what they paid this year (nothing more is expected from them)
+  const pastJobs=pastJobsThisYear(), past=k=>pastJobs.reduce((s,j)=>s+j[k],0);
+  const pastMonthNet=c2(past("monthActualNet"));
   // fraction of the year still remaining (for year projection on top of YTD)
   const nowD=new Date();
   const yearStart=new Date(nowD.getFullYear(),0,1), yearEnd=new Date(nowD.getFullYear()+1,0,1);
@@ -1028,14 +1248,14 @@ function calc(){
   const weekMin=jobCalcs.reduce((s,j)=>s+j.netMin*j.perWeek,0);
   const weekMax=jobCalcs.reduce((s,j)=>s+j.netMax*j.perWeek,0);
   // This month NET = actual paid this month + (remaining periods × per-check estimate range)
-  const monthNetMin=jobCalcs.reduce((s,j)=>s+j.monthActualNet+j.netMin*j.remainingPeriods,0);
-  const monthNetMax=jobCalcs.reduce((s,j)=>s+j.monthActualNet+j.netMax*j.remainingPeriods,0);
-  const monthGrossMin=jobCalcs.reduce((s,j)=>s+j.monthActualGross+j.grossMin*j.remainingPeriods,0);
-  const monthGrossMax=jobCalcs.reduce((s,j)=>s+j.monthActualGross+j.grossMax*j.remainingPeriods,0);
-  const yearNetMin=jobCalcs.reduce((s,j)=>s+j.ytdNet+j.netMin*j.per*yearFracLeft,0);
-  const yearNetMax=jobCalcs.reduce((s,j)=>s+j.ytdNet+j.netMax*j.per*yearFracLeft,0);
-  const ytdGrossTot=jobCalcs.reduce((s,j)=>s+j.ytdGross,0);
-  const ytdNetTot=jobCalcs.reduce((s,j)=>s+j.ytdNet,0);
+  const monthNetMin=past("monthActualNet")+jobCalcs.reduce((s,j)=>s+j.monthActualNet+j.netMin*j.remainingPeriods,0);
+  const monthNetMax=past("monthActualNet")+jobCalcs.reduce((s,j)=>s+j.monthActualNet+j.netMax*j.remainingPeriods,0);
+  const monthGrossMin=past("monthActualGross")+jobCalcs.reduce((s,j)=>s+j.monthActualGross+j.grossMin*j.remainingPeriods,0);
+  const monthGrossMax=past("monthActualGross")+jobCalcs.reduce((s,j)=>s+j.monthActualGross+j.grossMax*j.remainingPeriods,0);
+  const yearNetMin=past("ytdNet")+jobCalcs.reduce((s,j)=>s+j.ytdNet+j.netMin*j.per*yearFracLeft,0);
+  const yearNetMax=past("ytdNet")+jobCalcs.reduce((s,j)=>s+j.ytdNet+j.netMax*j.per*yearFracLeft,0);
+  const ytdGrossTot=past("ytdGross")+jobCalcs.reduce((s,j)=>s+j.ytdGross,0);
+  const ytdNetTot=past("ytdNet")+jobCalcs.reduce((s,j)=>s+j.ytdNet,0);
   // ----- "month settled?" — every bill paid AND the last paycheck of the month is in -----
   const allBillsPaid=S.monthly.length>0 && S.monthly.every(b=>b.paid);
   // is there any remaining payday still inside the current calendar month?
@@ -1080,8 +1300,9 @@ function calc(){
   const yearSpendEst=ySpent+yRemain;
   const netWorth=w.nw;
   const totalToSpend=spendCash-minKeepTotal;
-  const afterBills=c2(totalToSpend-dueBeforeTotal-miscLeft-setAsideTotal);
-  return {eff,mTotal,mLeft,mDebt,aTotal,aLeft,iTotal,cashTotal,savingsTotal,minKeepTotal,spendCash,ccDebt,ccLimit,miscBudget,miscSpent,miscLeft,payday,paydayInfo,daysToPay,until,dueList,dueBeforeTotal,setAside,setAsideTotal,lateTotal,aOpt,twice:w.twice,loanDebt:w.loan,dueThisMonth,dueLabel,monthSettled,jobCalcs,hasWeekly,weekMin,weekMax,monthNetMin,monthNetMax,monthGrossMin,monthGrossMax,yearNetMin,yearNetMax,ytdGrossTot,ytdNetTot,totalDebt,netWorth,totalToSpend,afterBills,yearSpendEst,ySpent,yRemain,monthlyGoing,monthlyPast};
+  const recurDue=recurUntil(until||now), recurDueTotal=c2(recurDue.reduce((s,x)=>s+x.amt,0)), recurMonth=recurMonthTotal();
+  const afterBills=c2(totalToSpend-dueBeforeTotal-recurDueTotal-miscLeft-setAsideTotal);
+  return {eff,mTotal,mLeft,mDebt,aTotal,aLeft,iTotal,cashTotal,savingsTotal,minKeepTotal,spendCash,ccDebt,ccLimit,miscBudget,miscSpent,miscLeft,payday,paydayInfo,daysToPay,until,dueList,dueBeforeTotal,setAside,setAsideTotal,lateTotal,aOpt,twice:w.twice,loanDebt:w.loan,dueThisMonth,dueLabel,monthSettled,jobCalcs,pastJobs,pastMonthNet,hasWeekly,weekMin,weekMax,monthNetMin,monthNetMax,monthGrossMin,monthGrossMax,yearNetMin,yearNetMax,ytdGrossTot,ytdNetTot,totalDebt,netWorth,totalToSpend,afterBills,recurDue,recurDueTotal,recurMonth,yearSpendEst,ySpent,yRemain,monthlyGoing,monthlyPast};
 }
 
 // ---------- notifications ----------
@@ -1109,6 +1330,7 @@ function collectAlerts(){
     if(diff>=0&&diff<=st.dueDays) out.push({key:"bill-"+b.id,title:"Bill due "+(diff===0?"today":"in "+diff+" day"+(diff>1?"s":"")),body:`${b.name} — ${fmt(billLeft(b))} due the ${on}`});
     else if(diff<0) out.push({key:"late-"+b.id,title:"Bill overdue",body:`${b.name} was due the ${on} — ${fmt(billLeft(b))}`});
   });
+  if(S.recur.length){ calc(); recurWarnings().forEach(w=>out.push({key:"ahead-"+w.a.id+"-"+ymd(w.hit.when),title:"Recurring deposits may be too much",body:recurWarnText(w)})); }
   S.annual.filter(b=>!b.paid&&b.date).forEach(b=>{
     const dd=new Date(b.date+"T12:00"); dd.setHours(0,0,0,0);
     const diff=Math.round((dd-now)/86400000);
@@ -1447,12 +1669,12 @@ function openAutopayAsk(){
   if(apShown()){ renderAutopayAsk(); return; }
   const host=document.getElementById("sheetHost");
   if(!host||host.innerHTML.trim()||autoQGet()) return;  // something else is open, or balances are updating
-  if(!autopayPending().length) return;
+  if(!autopayPending().length){ openRecurAsk(); return; }
   apUI=true; renderAutopayAsk();
 }
 function renderAutopayAsk(){
   const rows=autopayPending();
-  if(!rows.length){ if(apShown()) closeSheet(); apUI=false; return; }
+  if(!rows.length){ if(apShown()) closeSheet(); apUI=false; openRecurAsk(); return; }
   const item=r=>{
     const b=S[r.k].find(x=>x.id===r.id); if(!b) return "";
     const due=new Date(r.d+"T12:00").toLocaleDateString("en-US",{month:"short",day:"numeric"});
@@ -2509,11 +2731,12 @@ function cashToInvest(){
   const a=editing&&editing.item; if(!a) return;
   if(a.link&&S.invest.some(v=>v.link===a.link)){ alert(`${a.name} is already on Investments too, linked to this entry, and counts once.`); return; }
   const ref="cash:"+a.id, uses=[...allCatsWithKey().filter(({m})=>m.acct===ref||(m.syncFrom||[]).includes(ref)).map(({m})=>m.name),
-    ...S.monthly.filter(b=>b.acct===a.name).map(b=>b.name)];
+    ...S.monthly.filter(b=>b.acct===a.name).map(b=>b.name),...S.recur.filter(t=>t.from===ref).map(t=>"the recurring deposit to "+recurToName(t))];
   if(uses.length){ alert(`${a.name} is still used by ${uses.join(", ")}. Pick another account there first, then move it.`); return; }
   if(!confirm(`Move ${a.name} to Investments? It keeps its ${fmt(a.amt)} value and leaves your bank accounts.${a.url?" If it updates itself, turn that on again there.":""}`)) return;
   checkpoint();
   S.cash=S.cash.filter(x=>x.id!==a.id);
+  S.recur=S.recur.map(t=>t.to===ref?{...t,to:"invest:"+a.id}:t);
   S.invest.push({...BLANK.invest,id:a.id,name:a.name,amt:a.amt,apy:Number(a.apy)||0,link:a.link||"",url:a.url||"",last4:a.last4||""});
   addLog({name:a.name,action:"moved to Investments",delta:0,cat:"invest"});
   persist(); checkAlerts(); closeSheet(); setTab("invest");
@@ -2803,11 +3026,11 @@ const INFO={
   yearspend:{t:"Estimated spending this year",b:"A projection of everything you'll spend this calendar year. Each remaining month uses your current monthly bills (budgeted-to-pay amounts) plus your Misc, Health, and Transportation budgets, plus any annual bills due that month. Months that Ledger has already closed use what you really spent and paid. Months before that are estimated the same way, but debt payments that didn't exist on January 1 are left out — so the backfill reflects starting the year with only the debts you marked as existing since January. The total re-projects at the end of each month as your budgets change."},
   basegross:{t:"Base Gross",b:"Gross pay at your regularly scheduled hours for this job — no overtime, extra shifts, bonuses, or prizes. If the job has more than one rate, this is a range from the lowest to the highest rate."},
   basenet:{t:"Base Net",b:"Base Gross minus your current deduction + tax rate (learned from your latest stub). This is your expected take-home for a normal period."},
-  netest:{t:"Net income estimate",b:"Take-home estimates. Ranges: minimum = lowest budget rate, maximum = highest. Overtime is excluded because it isn't guaranteed. \"Actual\" figures come from pay stubs you've entered, matched by pay date."},
-  grossest:{t:"Gross income",b:"Pay before deductions. Same range logic as net: minimum = lowest budget rate, maximum = highest, overtime excluded. YTD comes from your latest entered stub."},
+  netest:{t:"Net income estimate",b:"Take-home estimates. Ranges: minimum = lowest budget rate, maximum = highest. Overtime is excluded because it isn't guaranteed. An archived job shows what it paid you this year and drops off in January. \"Actual\" figures come from pay stubs you've entered, matched by pay date."},
+  grossest:{t:"Gross income",b:"Pay before deductions. Same range logic as net: minimum = lowest budget rate, maximum = highest, overtime excluded. YTD comes from your latest entered stub for each job, including jobs you archived this year."},
   thismonth:{t:"This month",b:"Paychecks already received this month (from entered stubs, by pay date) plus estimated take-home for the paychecks still coming this month. Updates automatically as you add more stubs."},
-  yeartotal:{t:"Year total",b:"Year-to-date take-home from your latest stub, plus estimated take-home for the rest of the year based on your pay frequency and rate range."},
-  unalloc:{t:"Minimum Unallocated Funds",b:"Your minimum estimated monthly take-home minus your monthly budget (bills + misc). What's left over in the leanest case — money not already spoken for."},
+  yeartotal:{t:"Year total",b:"Year-to-date take-home from your latest stub for each job, plus estimated take-home for the rest of the year based on your pay frequency and rate range. A job you archived counts for what it paid you this year, with nothing added for later, and stops counting when a new year starts."},
+  unalloc:{t:"Minimum Unallocated Funds",b:"Your minimum estimated monthly take-home minus your monthly budget (bills + misc) and your recurring deposits. What's left over in the leanest case — money not already spoken for."},
   labelrates:{t:"Other pay labels",b:"Extra pay types like PTO or holiday — a label with a rate but no scheduled hours. These aren't part of your base estimate (that's just your regular hours). They're used when you log those hours on your schedule or enter them on a stub."},
   schedule:{t:"Schedule",b:"Enter hours as you work or as you're scheduled. Pick the matching pay label (Base, Shift 2, PTO, etc.) and enter hours — different rates on the same day are supported. Once a schedule exists, estimates use it instead of the min/max range. When you enter the actual pay stub, that becomes the source of truth instead."},
   netw:{t:"Net worth",b:"Total cash + investments − total debt (cards and loans). An account that's on both Accounts and Investments with the same sync key counts once."},
@@ -4820,6 +5043,7 @@ function openAddMenu(){
         <button onclick="openUpdateBalances()">🔄 &nbsp;Update balances</button>
         <button onclick="addPick('paybill')">✅ &nbsp;Pay a bill</button>
         <button onclick="addPick('move')">🔀 &nbsp;Move money</button>
+        <button onclick="openRecur(null)">🔁 &nbsp;Recurring deposit</button>
         <button class="d" onclick="closeSheet()">Cancel</button>
       </div>
     </div>`;
@@ -5071,13 +5295,14 @@ function planTotalsHTML(){
   u.rows.forEach(r=>{ const m=findCat(r.k,r.id); if(!m) return;
     cats+=r.s.sync?(Number(m.spent)||0):(r.on?Math.max(0,Number(r.amt)||0):(Number(m.budget)||0)); });
   cats=c2(cats);
-  const inc=c2(c.monthNetMin);
+  const inc=c2(c.monthNetMin-(u.when==="next"?c.pastMonthNet:0)); // a job you've left won't pay you next month
   if(!inc) return `<div class="hint">Spending budgets would total <b>${fmt(cats)}</b>. Add a job with rates to see this against your take-home.</div>`;
-  const left=c2(inc-bills-cats);
+  const left=c2(inc-bills-cats-c.recurMonth);
   return `<div class="mono" style="font-size:12px;line-height:1.7">
       <div style="display:flex;justify-content:space-between"><span>Take-home (lean month)</span><span>${fmt(inc)}</span></div>
       <div style="display:flex;justify-content:space-between"><span>− Bills</span><span>${fmt(bills)}</span></div>
       <div style="display:flex;justify-content:space-between"><span>− Spending budgets</span><span>${fmt(cats)}</span></div>
+      ${c.recurMonth?`<div style="display:flex;justify-content:space-between"><span>− Recurring deposits (about)</span><span>${fmt(c.recurMonth)}</span></div>`:""}
       <div style="display:flex;justify-content:space-between;font-weight:700;border-top:1px solid var(--line)"><span>${left<0?"Short":"Left over"}</span><span class="${left<0?"r":"g"}">${fmt(Math.abs(left))}</span></div>
     </div>${left<0?`<div class="hint" style="margin-top:4px">That plan spends more than you take home. Lower some amounts, or apply it and use Rebalance to find cuts.</div>`:""}`;
 }
@@ -5176,7 +5401,7 @@ function rbPlan(){
   const catCost=c2(cats.reduce((s,x)=>s+(x.sync?(Number(x.m.spent)||0):Math.max(Number(x.m.budget)||0,Number(x.m.spent)||0)),0));
   const over=cats.filter(x=>!x.sync&&(Number(x.m.spent)||0)>(Number(x.m.budget)||0)+0.005).map(x=>({name:x.m.name,amt:c2(x.m.spent-x.m.budget)}));
   const overTot=c2(over.reduce((s,o)=>s+o.amt,0));
-  const gap=income?c2(income-billTot-catCost):null;     // negative = short
+  const gap=income?c2(income-billTot-catCost-c.recurMonth):null;     // negative = short
   const shortBy=gap!==null&&gap<0?-gap:0;
   const need=c2(Math.max(shortBy,R.coverOver?overTot:0));
   const changes=[]; let left=need;
@@ -5262,7 +5487,7 @@ function rbPlan(){
     else if(!changes.length) spare=`You have ${fmt(spareAmt)} spare and no debt to put it on.`;
     if(pot>=0.5&&(changes.length||byHand.length)) spare=(spare?spare+" ":"")+`${fmt(pot)} is left after that.`;
   } else if(spareAmt>0.5) spare=R.spare==="savings"?`You have ${fmt(spareAmt)} spare. Move it to savings on payday with "Move money" under +.`:`You have ${fmt(spareAmt)} spare this month.`;
-  return {R,income,billTot,catCost,over,overTot,gap,shortBy,need,changes,stillShort:c2(Math.max(0,left)),spare,cats};
+  return {R,income,billTot,catCost,recur:c.recurMonth,over,overTot,gap,shortBy,need,changes,stillShort:c2(Math.max(0,left)),spare,cats};
 }
 let rbUI=null;
 function openRebalance(){
@@ -5279,6 +5504,7 @@ function renderRebalance(){
       ${rbLine("Take-home (lean month)",fmt(p.income))}
       ${rbLine("− Bills",fmt(p.billTot))}
       ${rbLine("− Spending budgets",fmt(p.catCost))}
+      ${p.recur?rbLine("− Recurring deposits (about)",fmt(p.recur)):""}
       ${rbLine(p.gap<0?"Short":"Left over",fmt(Math.abs(p.gap)),(p.gap<0?"r":"g")+"\" style=\"font-weight:700")}
     </div><div class="hint">A category that's over budget counts what it actually spent.</div>`
     :`<div class="hint">No income set up yet (add a job with rates), so this only covers overspending.</div>`;
@@ -5384,14 +5610,15 @@ function rebalanceKeep(){
 function analyzeBudget(){
   const c=calc();
   const monthBudget=c.mTotal+c.miscBudget;
-  const incMin=c.monthNetMin, incMax=c.monthNetMax;
+  const incMin=c2(c.monthNetMin-c.pastMonthNet), incMax=c2(c.monthNetMax-c.pastMonthNet); // a usual month: jobs you still have
   const recs=[];
   // income vs budget
   if(incMin>0){
-    const gapMin=incMin-monthBudget;
-    if(gapMin<0) recs.push(`⚠ In your leanest month you're short ${fmt(-gapMin)} — planned spending (${fmt(monthBudget)}) exceeds minimum take-home (${fmt(incMin)}). Trim variable categories or a bill's budgeted payment.`);
-    else recs.push(`✓ Even in a lean month you clear ${fmt(gapMin)} after all bills + budgets.`);
+    const gapMin=c2(incMin-monthBudget-c.recurMonth);
+    if(gapMin<0) recs.push(`⚠ In your leanest month you're short ${fmt(-gapMin)} — planned spending (${fmt(monthBudget)}) ${c.recurMonth?`plus about ${fmt(c.recurMonth)} of recurring deposits `:""}exceeds minimum take-home (${fmt(incMin)}). Trim variable categories or a bill's budgeted payment.`);
+    else recs.push(`✓ Even in a lean month you clear ${fmt(gapMin)} after all bills + budgets${c.recurMonth?` and about ${fmt(c.recurMonth)} of recurring deposits`:""}.`);
   }
+  recurWarnings().forEach(w=>recs.push(`⚠ ${esc(recurWarnText(w))}. Move a recurring deposit later or make it smaller.`));
   // over-budget categories
   [["Misc",S.misc],["Health",S.health||[]],["Transportation",S.transport||[]]].forEach(([label,arr])=>{
     arr.forEach(m=>{ if(m.budget>0&&m.spent>m.budget) recs.push(`• ${label}: "${esc(m.name)}" is over by ${fmt(m.spent-m.budget)}.`); });
@@ -5587,8 +5814,8 @@ function aiSnapshot(){
   const c=calc();
   const cat=a=>(a||[]).map(m=>({name:m.name,budget:m.budget||0,spent:m.spent||0}));
   return {
-    monthlyBills:c.mTotal, variableBudget:c.miscBudget, incomeLeanMonth:c.monthNetMin, incomeFullMonth:c.monthNetMax,
-    savings:c.savingsTotal, totalDebt:c.totalDebt,
+    monthlyBills:c.mTotal, variableBudget:c.miscBudget, incomeLeanMonth:c2(c.monthNetMin-c.pastMonthNet), incomeFullMonth:c2(c.monthNetMax-c.pastMonthNet),
+    recurringDeposits:c.recurMonth, savings:c.savingsTotal, totalDebt:c.totalDebt,
     cards:S.credit.map(x=>({name:x.name,balance:x.debt||0,apr:effectiveApr(x),limit:x.limit||0})),
     payoffOrder:payoffOrder().map(x=>x.name+(x.lock?" (on its own schedule, don't pay early)":"")),
     bills:S.monthly.map(b=>({name:b.name,minimum:b.minAmt||b.amt||0,budgeted:payAmt(b),recommended:recommendPay(b),balance:b.debt||0,apr:effectiveApr(b)})),
@@ -6889,19 +7116,21 @@ function archiveJob(jid,flag){
   if(flag) openArchived(); else closeSheet();
 }
 function openArchived(){
-  const arch=S.jobs.filter(j=>j.archived);
+  const arch=S.jobs.filter(j=>j.archived), yr=new Date().getFullYear();
+  const counts=j=>{ const e=earnedSoFar(j); return e.ytdNet||e.ytdGross?`${fmt(e.ytdNet)} take-home counts toward ${yr}, until Dec 31`:`No ${yr} stubs, so it doesn't count toward ${yr}`; };
   document.getElementById("sheetHost").innerHTML=`
     <div class="overlay center" onclick="if(event.target===this)closeSheet()">
       <div class="menu" style="padding:14px">
         <div style="font-weight:700;font-size:15px;margin-bottom:10px">Archived jobs</div>
         ${arch.length?arch.map(j=>`
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)">
-            <div><div class="name">${esc(j.name)}</div><div class="sub">${(j.stubs||[]).length} stub(s) kept</div></div>
-            <div style="display:flex;gap:6px">
+          <div style="padding:8px 0;border-bottom:1px solid var(--line)">
+            <div><div class="name">${esc(j.name)}</div><div class="sub">${(j.stubs||[]).length} stub(s) kept · ${counts(j)}</div></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+              <button class="btn ghost" style="width:auto;padding:6px 10px;font-size:12px" onclick="closeSheet();openStub(${j.id})">Enter last stub</button>
               <button class="btn ghost" style="width:auto;padding:6px 10px;font-size:12px;border-bottom:1px solid var(--line)" onclick="archiveJob(${j.id},false)">Unarchive</button>
               <button class="btn danger" style="width:auto;padding:6px 10px;font-size:12px" onclick="jeDelete(${j.id})">Delete</button>
             </div>
-          </div>`).join(""):'<div class="hint">No archived jobs. Archiving a job keeps its pay history in Pay stubs.</div>'}
+          </div>`).join(""):'<div class="hint">No archived jobs. When you leave a job, archive it: its pay history stays in Pay stubs, and what it paid you still counts until the year ends.</div>'}
         <div style="display:flex;justify-content:flex-end;margin-top:12px"><button class="btn ghost" style="width:auto" onclick="closeSheet()">Close</button></div>
       </div>
     </div>`;
@@ -7092,6 +7321,7 @@ function safeHTML(c){
   const line=(l,v,cls)=>`<div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:3px 0"><span>${l}</span><span class="mono ${cls||""}">${v}</span></div>`;
   return line("Extra cash (savings and minimums out)",fmt(c.totalToSpend))
     +line(`− Bills due by ${untilName(c)==="Payday"?"payday":untilName(c)}`,fmt(c.dueBeforeTotal))
+    +(c.recurDueTotal?line("− Recurring deposits by then",fmt(c.recurDueTotal))+c.recurDue.map(x=>`<div class="hint" style="display:flex;justify-content:space-between;padding-left:12px"><span>${esc(x.name)} · ${shortDay(x.when)}</span><span class="mono">${fmt(x.amt)}</span></div>`).join(""):"")
     +(c.setAside.length?line("− Set aside",fmt(c.setAsideTotal))+c.setAside.map(x=>`<div class="hint" style="display:flex;justify-content:space-between;padding-left:12px"><span>${esc(x.name)} · for ${esc(x.cat)}</span><span class="mono">${fmt(x.amt)}</span></div>`).join(""):"")
     +line("− Left in this month's budgets",fmt(c.miscLeft))
     +`<div style="border-top:1px solid var(--line);margin-top:4px;padding-top:4px;font-weight:700">${line(`Safe till ${untilName(c)==="Payday"?"payday":untilName(c)}`,fmt(c.afterBills),c.afterBills>=0?"g":"r")}</div>`;
@@ -7100,6 +7330,24 @@ function safeInfo(){
   const c=calc();
   INFO.safe={t:"Safe to spend",b:safeHTML(c)+(untilName(c)!=="Payday"?`<div style="margin-top:8px">Today's paycheck is in or due today, so this looks ahead to the next one.</div>`:"")};
   infoPop("safe");
+}
+const shortDay=d=>d.toLocaleDateString("en-US",{month:"short",day:"numeric"});
+function extraInfo(){
+  const c=calc(), x=extraCash(c), line=(l,v,cls)=>`<div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:3px 0"><span>${l}</span><span class="mono ${cls||""}">${v}</span></div>`;
+  const part=(due,rec,to,income,tot)=>line("Extra cash (savings and minimums out)",fmt(c.totalToSpend))+(income?line("+ Checks still coming this month (lowest estimate)",fmt(x.income)):"")
+    +line(`− Bills due by ${shortDay(to)}`,fmt(due))+(rec?line(`− Recurring deposits by ${shortDay(to)}`,fmt(rec)):"")+(x.loose?line("− Unpaid bills with no due day",fmt(x.loose)):"")+(c.setAsideTotal?line("− Set aside",fmt(c.setAsideTotal)):"")+line("− Left in this month's budgets",fmt(c.miscLeft))
+    +`<div style="border-top:1px solid var(--line);margin-top:4px;padding-top:4px;font-weight:700">${line(income?"Whole month":"From cash you have now",fmt(tot),tot>=0?"g":"r")}</div>`;
+  INFO.extra={t:"Extra you have this month",b:part(x.nowDue,x.nowRec,x.nowTo,false,x.now)+(x.checks.length?`<div style="height:10px"></div>`+part(x.monthDue,x.monthRec,x.to,true,x.month):"")
+    +`<div style="margin-top:8px">This is on top of the payments already in your bills.${x.checks.length?" The number shown is the lower of the two, so it never counts on a check that isn't in yet. Once a check lands, enter its stub so it isn't counted twice.":""} Debt and Investments show the same money, so it can only go to one of them.</div>`};
+  infoPop("extra");
+}
+// the same figure on Debt and Investments
+function extraHTML(c,x){
+  const more=x.checks.length&&x.month>x.amt+1, last=x.checks[x.checks.length-1];
+  const sub=more?`About ${fmt(x.month)} once your ${shortDay(last.date)} check is in.`
+    :x.amt>0?`After bills${S.recur.length?" and recurring deposits":""} due by ${shortDay(x.month<x.now?x.to:x.nowTo)}, budgets and money set aside.`
+    :`Bills, ${S.recur.length?"recurring deposits, ":""}budgets and money set aside need ${x.now<-0.005||x.month<-0.005?fmt(-Math.min(x.now,x.month))+" more than you have":"all of it"}.`;
+  return krow(`<span style="cursor:pointer" onclick="extraInfo()">Extra you have this month ⓘ</span>`,fmt(x.amt),x.amt>0?"g":"a",true)+`<div class="hint" style="margin:-2px 0 8px">${sub}</div>`;
 }
 function hdrStatsHTML(c){
   return `
@@ -7128,21 +7376,23 @@ function setPayTab(t){ payTab=t; render(true); }
 const rng=(a,b)=>Math.abs(a-b)<0.005?fmt(a):fmt(a)+" – "+fmt(b);
 const ii=key=>`<span style="cursor:pointer" onclick="infoPop('${key}')">ⓘ</span>`;
 function estimatesHTML(c){
-  if(!S.jobs.filter(j=>!j.archived).length)
+  if(!S.jobs.filter(j=>!j.archived).length&&!c.pastJobs.length)
     return `<div class="card"><div class="hint">Add a job under the Jobs tab, enter a paystub, and income estimates show here.</div></div>`;
   const perJob=c.jobCalcs.map(j=>
     krow(esc(j.job.name)+(j.job.title?` — ${esc(j.job.title)}`:"")+` (${FREQ[j.job.freq]?.label||j.job.freq}, ${j.job.type==="ft"?"full-time":"part-time"})`,
       rng(j.netMin,j.netMax))).join("");
+  const pastRows=k=>c.pastJobs.filter(j=>j[k]).map(j=>krow(esc(j.job.name)+(j.job.title?` — ${esc(j.job.title)}`:"")+` (archived, earned in ${new Date().getFullYear()})`,fmt(j[k]))).join("");
   const monthBudget=c.mTotal+c.miscBudget;
-  const unalloc=c.monthNetMin-monthBudget;
+  const unalloc=c2(c.monthNetMin-monthBudget-c.recurMonth);
   return `<div class="card">
     <div class="sec" style="margin-top:0">Net income estimate ${ii('netest')}</div>
-    ${perJob}
+    ${perJob}${pastRows("ytdNet")}
     ${c.hasWeekly?krow("Upcoming week",rng(c.weekMin,c.weekMax),"g",false,true):""}
     ${krow(`This month ${ii('thismonth')}`,rng(c.monthNetMin,c.monthNetMax),"g",true,!c.hasWeekly)}
     ${krow(`Year total ${ii('yeartotal')}`,rng(c.yearNetMin,c.yearNetMax),"g",true)}
     ${krow(`Minimum Unallocated Funds ${ii('unalloc')}`,fmt(unalloc),unalloc>=0?"g":"r",false,true)}
     <div class="sec" style="margin-top:14px">Gross income ${ii('grossest')}</div>
+    ${pastRows("ytdGross")}
     ${krow("This month",rng(c.monthGrossMin,c.monthGrossMax))}
     ${krow("Gross YTD total",fmt(c.ytdGrossTot),"b")}
   </div>`;
@@ -7368,7 +7618,7 @@ function debtTab(c){
     section:(a,b)=>a.type.localeCompare(b.type)||b.apr-a.apr,
   };
   all.sort(sorters[debtSort]||sorters.payoff);
-  const totalDebt=all.reduce((s,x)=>s+x.debt,0);
+  const totalDebt=all.reduce((s,x)=>s+x.debt,0), xc=extraCash(c), whole=Math.floor(xc.amt);
   const mi=all.reduce((s,x)=>s+x.debt*x.apr/1200,0);
   const po=debtSort==="payoff", free=all.filter(x=>!x.lock), lead=po&&free[0]?free[0]:null;
   const plans={}; if(po) Object.keys(PAYOFF_GOALS).forEach(g=>{ plans[g]=payoffPlan(g,R.extra); });
@@ -7404,7 +7654,10 @@ function debtTab(c){
       <div class="sec" style="margin-top:0">Payoff plan</div>
       <div style="display:flex;gap:6px;margin-bottom:8px">${Object.keys(PAYOFF_GOALS).map(g=>`<button class="tab ${R.goal===g?"on":""}" style="flex:1;padding:8px 4px;font-size:12px" onclick="setPayoff('goal','${g}')">${PAYOFF_GOALS[g]}</button>`).join("")}</div>
       <div class="hint" style="margin-bottom:8px">${why}</div>
-      <label class="fld" style="margin-bottom:8px"><span>Extra you can pay each month</span><input type="number" inputmode="decimal" step="1" min="0" placeholder="0" value="${R.extra||""}" onchange="setPayoff('extra',this.value)"></label>
+      ${extraHTML(c,xc)}
+      <label class="fld" style="margin-bottom:8px"><span>Extra you plan to pay each month</span><input type="number" inputmode="decimal" step="1" min="0" placeholder="0" value="${R.extra||""}" onchange="setPayoff('extra',this.value)"></label>
+      ${lead&&whole>0&&whole!==R.extra?`<button class="btn ghost" style="margin-bottom:8px" onclick="setPayoff('extra',${whole})">Use ${fmtShort(whole)}</button>`:""}
+      ${R.extra>xc.amt+0.005?`<div class="hint a" style="margin-bottom:8px">Your plan is ${fmt(R.extra-xc.amt)} more than you have right now.</div>`:""}
       ${lead?`<div style="font-size:13px;margin-bottom:4px">${R.extra>0?`Your extra ${fmt(R.extra)}`:"Any extra"} goes to <b>${esc(lead.name)}</b>. Everything else gets its normal payment.</div>`:`<div style="font-size:13px">Every debt here is on its own schedule, so nothing takes extra.</div>`}
       ${plan&&plan.months!==null?krow("All clear around",inMonths(plan.months),"g")+krow("Interest until then",fmt(plan.interest),"a"):""}
       ${others?`<div class="hint" style="margin-top:4px">Interest on the other plans: ${others}.</div>`:""}
@@ -7415,6 +7668,7 @@ function debtTab(c){
       ${krow("Total debt (cards + loans)",fmt(totalDebt),"r")}
       ${krow("Interest cost per month (approx)",fmt(mi),"a")}
       ${krow("Per year if balances stay flat",fmt(mi*12),"a")}
+      ${po?"":extraHTML(c,xc)}
     </div>
     ${planner}
     <div style="display:flex;align-items:center;gap:8px;margin:0 0 10px">
@@ -7433,7 +7687,8 @@ function debtTab(c){
 
 function investTab(c){
   const add=`<button class="btn ghost" style="width:100%;margin-top:4px" onclick="openEdit('invest',null)">+ Investment account</button>`;
-  if(!S.invest.length) return `<div class="empty">No investments yet.</div>${add}`;
+  const extra=`<div class="card">${extraHTML(c,extraCash(c))}</div>`;
+  if(!S.invest.length) return `${extra}<div class="empty">No investments yet.</div>${add}<div style="height:12px"></div>${recurHTML()}`;
   const rows=S.invest.map(v=>{
     const pct=v.goal?(v.amt/v.goal)*100:0;
     return `<div class="card" style="padding:12px;margin-bottom:8px;cursor:pointer" onclick="openEdit('invest',${v.id})">
@@ -7446,7 +7701,7 @@ function investTab(c){
       ${c.twice.includes(v)?'<div class="hint" style="margin-top:4px">Also on Accounts. Counts once in net worth.</div>':""}
     </div>`;
   }).join("");
-  return `<div class="mono d" style="font-size:13px;margin:6px 0 14px">Portfolio total: <span class="g" style="font-weight:700">${fmt(c.iTotal)}</span></div>${twinHTML()}${rows}${add}`;
+  return `<div class="mono d" style="font-size:13px;margin:6px 0 14px">Portfolio total: <span class="g" style="font-weight:700">${fmt(c.iTotal)}</span></div>${extra}${twinHTML()}${rows}${add}<div style="height:12px"></div>${recurHTML()}`;
 }
 
 function accountsTab(c){
@@ -7484,6 +7739,7 @@ function accountsTab(c){
     <button class="btn ghost" style="width:100%;margin-bottom:12px" onclick="openUpdateBalances()">🔄 &nbsp;Update all balances</button>
     ${twinHTML()}${S.cash.length?cashRows:""}
     ${S.credit.length?`<div class="sec" style="margin-top:20px">Credit · ${fmt(c.ccDebt)} owed / ${fmtShort(c.ccLimit)} limit</div>${ccRows}`:""}
+    <div style="height:12px"></div>${recurHTML()}
     <div class="hint" style="margin-top:16px;cursor:pointer" onclick="openBackup()">💾 Last backup: <span class="${Date.now()-lastBackupAt()>14*86400000?"a":""}">${agoText(lastBackupAt())}</span></div>`;
 }
 
